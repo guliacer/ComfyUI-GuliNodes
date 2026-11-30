@@ -67,7 +67,7 @@
 
 | 类别 | 能力概括 |
 | --- | --- |
-| 画布与前端 | 整理节点与编组、复制颜色和尺寸、移动吸附、折叠与端口列表显示、主题与特效、文本快捷操作，并修复 DOM 控件遮挡画布。 |
+| 画布与前端 | 整理节点与编组、复制颜色和尺寸、移动吸附、折叠与端口列表显示、主题与特效、文本快捷操作、可选的子图图像与视频生成预览，并修复 DOM 控件遮挡画布。 |
 | 图像与 Latent | 图像加载与遮罩读取、变换与色彩调整、比例缩放与尺寸适配、裁剪回贴、分区编辑、混淆解码、压缩保存、对比预览及超分。 |
 | 文本与 AI | 文本加载与拼接、预设库、密钥与模型获取、数学与种子输入、CLIP 编码、Qwen 提示词增强与优化、镜头打光及网页 / 文本反推。 |
 | 模型与视频 | 20 槽 LoRA 与分组管理、Z-Image 采样、模型与显存清理，以及本机视频加载、IMAGE + AUDIO 合成、压缩和保存。 |
@@ -194,13 +194,21 @@ VAE、CLIP、LoRA 分别放 `models/vae/`、`models/text_encoders/`、`models/lo
 
 RTX 4060 Ti 16GB / Qwen PE Q5_K_S 的同参 64-token 生成实测为 17.44 → 2.15 秒（生成阶段约 8.1 倍），完整节点样本约 15–36 秒且不含排队，硬件、加载与输出长度仍会影响耗时。
 
+## 子图生成预览
+
+开关默认关闭；刷新 ComfyUI 页面后，在「设置 → GuliNodes → 子图预览 → 图像与视频生成预览」开启，无需手动曝光子图预览。
+
+- 生成过程中，在外层及嵌套子图显示后端发出的采样预览帧；图像完成后支持多图翻页、双击放大和打开原文件。
+- 视频编码完成后可直接播放；采样阶段是否有画面取决于后端是否发送预览帧。
+- 支持经典画布、Nodes 2.0 和深浅主题，保留用户手动调整的节点尺寸；关闭开关立即移除本功能预览、停止播放并释放临时资源。
+
+详见[子图生成预览使用说明](<docs/子图生成预览.md>)。
+
 ## 更新记录
 
-### v1.5.1（2026-11-16）
+### v1.5.1（2026-11-30 更新）
 
-- **提示词增强拆分**：新增 `GG 提示词增强（LLM）` 与 `GG 提示词增强（PE）` 独立节点，模型在节点内选择、PE 走原生 `QWEN_IMAGE`，旧融合节点保留兼容。
-- **GG 耗时**：新增无需接线的耗时 Dashboard，展示总用时与最慢三个节点的真实比例条，样式随主题切换、尺寸与结果随工作流保存。
-- **本地LLM 防退化**：生成前清理推理状态、首轮用节点种子，检测到截断或异常复读时重启 worker 换随机种子重试一次。
+- **子图生成预览新增**：提供默认关闭的图像与视频预览开关，在外层及嵌套子图显示采样帧与生成结果，支持图像翻页放大、视频播放和双画布，并保留用户尺寸。
 
 历史版本的完整原文见[历史更新记录](<CHANGELOG.md>)。
 
@@ -212,6 +220,7 @@ RTX 4060 Ti 16GB / Qwen PE Q5_K_S 的同参 64-token 生成实测为 17.44 → 2
 | --- | --- |
 | [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、[前端](https://github.com/Comfy-Org/ComfyUI_frontend)、[LiteGraph](https://github.com/jagenjo/litegraph.js) | 原生 API 适配：节点、画布、徽章、分组、设置、Nodes 2.0 原生 DOM 控件与折叠布局、官方蒙版编辑器、图像预览标志、选项确认的子图输入解析、Qwen 条件编码与视频工作流。 |
 | [ComfyUI 执行事件](https://github.com/Comfy-Org/ComfyUI)、[前端 API](https://github.com/Comfy-Org/ComfyUI_frontend) | 原生 API 适配：GG 耗时通过执行开始 / 结束与 progress_state 的节点状态观测计时，按提交快照和工作流实例隔离，展示复用本项目 GG 标题；不修改原生执行器。 |
+| [Comfyui-MK-Theme](https://github.com/Zizzp0318/Comfyui-MK-Theme) | 思路参考：子图外层显示内部采样预览；GuliNodes 独立实现默认关闭的图像与视频预览、嵌套路由和双画布显示，不复制主题或预览源码。 |
 | [KJNodes](https://github.com/kijai/ComfyUI-KJNodes)、[JosiaNodes](https://github.com/Josia-doit/ComfyUI_JosiaNodes)、[rgthree](https://github.com/rgthree/rgthree-comfy) | 思路参考：双图对比、画布标注、分组样式与单组 / 多组启停。 |
 | [ComfyUI_essentials](https://github.com/cubiq/ComfyUI_essentials)、[QQ / Wysl](https://github.com/wysl/QQ_ComfyUI_Tools) | 思路参考：数学表达式与多选控件，提示词增强 API / 本地PE 逻辑及官方模板移植自 TE MAN / QQ 同类节点。 |
 | [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) | 桥接：GGUF 推理与按架构选择视觉 handler，不内置其推理或投影实现。 |
