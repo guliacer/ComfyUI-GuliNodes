@@ -50,7 +50,7 @@ Icon = ""
 
 [tool.gulinodes]
 name = "ComfyUI-GuliNodes"
-node_count = 58
+node_count = 60
 python_package = "guli_nodes"
 web_directory = "web"
-summary = "Custom nodes for image tools, image super-resolution, video compression, text processing, LoRA helpers, workflow helpers, Z-Image sampling, and opt-in nested subgraph image/video generation previews."
+summary = "Custom nodes for image tools, image super-resolution, video compression, shared image/video/audio media loader entries, text processing, LoRA helpers, workflow helpers, Z-Image sampling, node header parameter visibility controls, an optional GuliNodes category pin in the add-node dialog, and opt-in nested subgraph image/video generation previews."

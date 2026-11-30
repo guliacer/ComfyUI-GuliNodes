@@ -4,6 +4,8 @@ import re
 import comfy.utils
 import node_helpers
 
+from .final_prompt import capture_final_prompt
+
 try:
     from comfy_api.latest import io
 except Exception:
@@ -114,7 +116,10 @@ def _encode_from_values(
     negative_prompt,
     resolution,
     images,
+    node_id=None,
 ):
+    # 这里拿到的就是优化/拼接后、真正送进编码器的正向提示词。
+    capture_final_prompt(positive_prompt, node_id, POSITIVE_PROMPT)
     return _encode_qwen_image21(
         clip,
         vae,
@@ -167,6 +172,7 @@ if io is not None:
                     io.Conditioning.Output(display_name="正面条件"),
                     io.Conditioning.Output(display_name="负面条件"),
                 ],
+                hidden=[io.Hidden.unique_id],
             )
 
         @classmethod
@@ -186,6 +192,7 @@ if io is not None:
                 负向提示词,
                 分辨率,
                 图像 or {},
+                node_id=cls.hidden.unique_id,
             )
             return io.NodeOutput(positive, negative)
 
@@ -200,6 +207,9 @@ else:
                     RESOLUTION: ("INT", {"default": 1024, "min": 0, "max": 4096, "step": 32}),
                     POSITIVE_PROMPT: ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True, "placeholder": "输入正向提示词"}),
                     NEGATIVE_PROMPT: ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True, "placeholder": "输入负向提示词", "tooltip": "单独编码负向提示词并输出负面条件。"}),
+                },
+                "hidden": {
+                    "unique_id": "UNIQUE_ID",
                 },
                 "optional": {
                     "vae": ("VAE", {"tooltip": "可选外接 VAE；连接后会将参考图编码为 reference_latents。"}),
@@ -216,7 +226,7 @@ else:
         CATEGORY = CATEGORY
         DESCRIPTION = "使用外接 CLIP 与可选 VAE 编码 Qwen Image 2.1 条件；正向和负向提示词分别编码，参考图可写入 reference_latents。"
 
-        def encode(self, clip, **kwargs):
+        def encode(self, clip, unique_id=None, **kwargs):
             images = {
                 f"{IMAGE_PREFIX}{index}": kwargs.get(f"{IMAGE_PREFIX}{index}")
                 for index in range(1, MAX_IMAGES + 1)
@@ -228,6 +238,7 @@ else:
                 kwargs.get(NEGATIVE_PROMPT, ""),
                 kwargs.get(RESOLUTION, 1024),
                 images,
+                node_id=unique_id,
             )
 
 

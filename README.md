@@ -74,7 +74,7 @@
 
 ## 节点清单
 
-当前共 **59 个节点**（后端 58 个 + 前端 `GG 选项确认`），最新变化见[更新记录](<#更新记录>)，详细参数见[使用指南](<docs/使用指南.md>)。
+当前共 **61 个注册入口**（后端 60 个 + 前端 `GG 选项确认`，其中「GG 素材加载」在图像、视频、音频分类各有一个共用实现的入口），最新变化见[更新记录](<#更新记录>)，详细参数见[使用指南](<docs/使用指南.md>)。
 
 ### 图像、尺寸与 Latent
 
@@ -119,7 +119,6 @@
 | 节点 | 用途 |
 | --- | --- |
 | `GG 文本` | 显示并复制文本。 |
-| `GG TXT加载` | 选择、上传或按路径读取 TXT / MD 文件。 |
 | `GG 文本拼接` | 最多 20 段按顺序拼接，支持自定义分隔符、空段跳过与内容 / 接线驱动的自动增长。 |
 | `GG 提示词库` | 按分类添加、编辑或删除预设，点击追加 / 取消，用户区存储并跨工作流共享。 |
 | `GG CLIP文本` | 接收上游 CLIP 并编码文本；模型由 `CLIPLoader` 管理。 |
@@ -134,7 +133,7 @@
 | `GG 简单数学表达式` | 输入、表达式与结果随接线增长，每条结果兼容 INT / FLOAT 下游。 |
 | `GG 种子生成器` | 生成或固定随机种子。 |
 | `GG 标题` | 添加画布标题和分区标注。 |
-| `GG 耗时` | 无需接线的耗时 Dashboard：左侧大号总用时，右侧最慢三个节点与真实比例条；保留 GG 标题式样式配置与单独查看选项。 |
+| `GG 耗时` | 无需接线的耗时 Dashboard：左侧大号总用时，右侧最慢三个节点与真实比例条；直接展示统计结果，无需编辑文本或调整参数。 |
 | `GG 多组控制` | 选择多个编组并批量或单独启停，显示状态、支持组跳转和布尔连线控制。 |
 | `GG 单组控制` | 选择单个编组并通过开关或布尔输入启停。 |
 | `GG 选择` | 输入按连线自动新增（默认 1 路，最多 20 路），`生效输入` 只列出已连线的分支；类型跟随上游自动适配（同官方 If/Else），只执行选中的那一路，其余分支不参与求值。 |
@@ -149,6 +148,7 @@
 | `GG LoRA组加载` | 管理多组 LoRA，可通过组标签或连接「GG 选项确认」选择生效组；双击组标签可改名，组数据随工作流保存。 |
 | `GG 内存清理` | 卸载模型、清理设备缓存并输出报告；保留旧工作流的 VAE 缓存兼容字段。 |
 | `GG Z-Image采样器` | Z-Image 专用采样。 |
+| `GG 素材加载` | 可从图像、视频、音频分类进入，统一管理三种素材，独立网格/列表、双击详情和时间范围，仅输出 GG_MEDIA，素材增减不改变节点尺寸；见[完整说明](<docs/素材加载.md>)。 |
 | `GG 视频加载` | 从 input / temp / output 或文件路径加载并预览视频。 |
 | `GG 视频路径加载` | 从本机路径读取大视频，避免浏览器上传限制。 |
 | `GG 视频合成` | 将 IMAGE 批次与 AUDIO 合成 VIDEO，支持格式、帧率、CRF 和音频修剪。 |
@@ -208,7 +208,15 @@ RTX 4060 Ti 16GB / Qwen PE Q5_K_S 的同参 64-token 生成实测为 17.44 → 2
 
 ### v1.5.1（2026-11-30 更新）
 
+- **GG 素材加载新增**：可从图像、视频、音频三个分类进入并统一管理素材，提供独立视图、批量导入、详情编辑与延迟读取，并保持用户节点尺寸及工作流配置。
 - **子图生成预览新增**：提供默认关闭的图像与视频预览开关，在外层及嵌套子图显示采样帧与生成结果，支持图像翻页放大、视频播放和双画布，并保留用户尺寸。
+- **节点菜单优化**：添加节点窗口默认将 GuliNodes 分类置顶，保留搜索相关性、分类名称与其他分类顺序，可在设置中关闭。
+- **GG 耗时优化**：简化计时展示与编辑入口。
+- **节点显隐交互优化**：支持隐藏参数与端口，并保持切换工作流前后的节点宽高及文本框高度。
+- **Latent 尺寸链路优化**：修正 Latent、图像宽高及 Z-Image 采样器的压缩倍率与边长换算。
+- **图像保存节点优化**：支持将实际用于采样的正向提示词另存为同名 TXT。
+- **GG 网页AI图像反推优化**：默认节点高度调整为 1100，保留旧工作流尺寸。
+- **文本节点与文档精简**：移除 `GG TXT加载` 及其前端入口，保留 `GG 文本拼接`，并清理小说处理相关失效说明。
 
 历史版本的完整原文见[历史更新记录](<CHANGELOG.md>)。
 
@@ -218,12 +226,14 @@ RTX 4060 Ti 16GB / Qwen PE Q5_K_S 的同参 64-token 生成实测为 17.44 → 2
 
 | 来源 | 涉及功能与关系 |
 | --- | --- |
-| [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、[前端](https://github.com/Comfy-Org/ComfyUI_frontend)、[LiteGraph](https://github.com/jagenjo/litegraph.js) | 原生 API 适配：节点、画布、徽章、分组、设置、Nodes 2.0 原生 DOM 控件与折叠布局、官方蒙版编辑器、图像预览标志、选项确认的子图输入解析、Qwen 条件编码与视频工作流。 |
+| [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、[前端](https://github.com/Comfy-Org/ComfyUI_frontend)、[LiteGraph](https://github.com/jagenjo/litegraph.js) | 原生 API 适配：节点、画布、徽章、分组、设置、Nodes 2.0 原生 DOM 控件与折叠布局、官方蒙版编辑器、图像预览标志、选项确认的子图输入解析、空 Latent 压缩倍率与采样尺寸适配、Qwen 条件编码与视频工作流。 |
 | [ComfyUI 执行事件](https://github.com/Comfy-Org/ComfyUI)、[前端 API](https://github.com/Comfy-Org/ComfyUI_frontend) | 原生 API 适配：GG 耗时通过执行开始 / 结束与 progress_state 的节点状态观测计时，按提交快照和工作流实例隔离，展示复用本项目 GG 标题；不修改原生执行器。 |
 | [Comfyui-MK-Theme](https://github.com/Zizzp0318/Comfyui-MK-Theme) | 思路参考：子图外层显示内部采样预览；GuliNodes 独立实现默认关闭的图像与视频预览、嵌套路由和双画布显示，不复制主题或预览源码。 |
 | [KJNodes](https://github.com/kijai/ComfyUI-KJNodes)、[JosiaNodes](https://github.com/Josia-doit/ComfyUI_JosiaNodes)、[rgthree](https://github.com/rgthree/rgthree-comfy) | 思路参考：双图对比、画布标注、分组样式与单组 / 多组启停。 |
 | [ComfyUI_essentials](https://github.com/cubiq/ComfyUI_essentials)、[QQ / Wysl](https://github.com/wysl/QQ_ComfyUI_Tools) | 思路参考：数学表达式与多选控件，提示词增强 API / 本地PE 逻辑及官方模板移植自 TE MAN / QQ 同类节点。 |
 | [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) | 桥接：GGUF 推理与按架构选择视觉 handler，不内置其推理或投影实现。 |
+| ~~[llama.cpp](https://github.com/ggml-org/llama.cpp)、[服务接口文档](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)~~ | ~~桥接：小说本地推理调用 llama-server 的健康检查、聊天模板、Token 计数及 OpenAI 兼容接口，进程管理由本项目实现。~~ |
+| ~~[ComfyUI LLM Text Processor](https://github.com/KingManiya/ComfyUI-LLM-text-processor)~~ | ~~需求对照，核对已有本地 GGUF 文本处理能力。~~ |
 | [Goohaitools](https://github.com/goohai/Goohaitools-comfyui) | 适配 / 思路参考：提示词增强与性能对照（文生图复用 Qwen 聊天模板关闭思考）、遮罩裁剪恢复、区域编辑、图像合并及缩放，按本项目结构与自带库重写。 |
 | [ComfyUI-BlueBox](https://github.com/zhoutingxi/ComfyUI-BlueBox) | 思路参考：图像加载、颜色校准和 Qwen 稳定尺寸候选与落框方式。 |
 | [ComfyUI_LayerStyle](https://github.com/chflame163/ComfyUI_LayerStyle) | 适配：宽高与颜色生成纯色图像的功能形态。 |
@@ -232,7 +242,8 @@ RTX 4060 Ti 16GB / Qwen PE Q5_K_S 的同参 64-token 生成实测为 17.44 → 2
 | [大番茄混淆工具](https://dfqtphx.netlify.app) | 算法思路：Hilbert 像素置换、4 位密码、尺寸条码与像素备份自愈。 |
 | [Prompt Assistant](https://github.com/yawiii/ComfyUI-Prompt-Assistant) | 思路参考：文本框复制、粘贴与清空悬浮按钮。 |
 | [李心宝爱玩Ai](https://www.runninghub.cn/post/2108448477058527233/)、[B 站](https://space.bilibili.com/470042957/dynamic) | 思路参考：光效多选、主体开关和光照方向面板，扩展机位与 72 种光效由本项目重写。 |
-| [ffmpeg](https://ffmpeg.org/)、[小丸工具箱](https://github.com/wzxjohn/marukotoolbox) | 运行时调用 ffmpeg / ffprobe，视频编码器选项形态参考小丸，不打包其二进制。 |
+| [PyAV](https://github.com/PyAV-Org/PyAV)、[Pillow](https://github.com/python-pillow/Pillow) | 原生环境复用：素材加载的 VFR 原始时间戳读取、无 ffprobe 时的内容探测、静态图像与缩略图，不新增依赖。 |
+| [ffmpeg](https://ffmpeg.org/)、[小丸工具箱](https://github.com/wzxjohn/marukotoolbox) | 运行时调用 ffmpeg / ffprobe，用于视频处理及素材加载的内容校验、封面、波形、精确音频裁剪和兼容预览，视频编码器选项形态参考小丸，不打包其二进制。 |
 | 本地「视觉生命」、ColorCorrect、ComfyUI-Group-Styler 与 TapRelay | 本地交互、色彩调节、前端分组路线及通知协议参考，来源细节见完整说明。 |
 
 ## 贡献

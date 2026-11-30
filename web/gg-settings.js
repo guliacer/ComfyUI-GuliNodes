@@ -134,11 +134,20 @@ app.registerExtension({
         {
             id: `${SETTINGS_ID}.enablePortListToggle`,
             category: ["GuliNodes", "\u8282\u70b9\u663e\u793a"],
-            name: "\u8f93\u5165\u8f93\u51fa\u5217\u8868\u9690\u85cf\u6309\u94ae",
+            name: "\u7aef\u53e3\u663e\u793a\u6309\u94ae",
             type: "boolean",
             defaultValue: false,
-            tooltip: "\u5f00\u542f\u540e\uff0c\u5728\u6709\u8f93\u5165\u6216\u8f93\u51fa\u7684\u8282\u70b9\u6807\u9898\u680f\u663e\u793a\u6309\u94ae\uff0c\u53ef\u4ee5\u9690\u85cf\u6216\u6062\u590d\u7aef\u53e3\u5217\u8868",
+            tooltip: "\u5728\u8282\u70b9\u6807\u9898\u680f\u663e\u793a\u7aef\u53e3\u6309\u94ae\uff0c\u53ef\u9690\u85cf\u6216\u6062\u590d\u8f93\u5165\u8f93\u51fa\u7aef\u53e3\u3002",
             onChange: (value) => { window.__ggApplyPortListToggle?.(value); },
+        },
+        {
+            id: `${SETTINGS_ID}.enableParameterToggle`,
+            category: ["GuliNodes", "节点显示"],
+            name: "节点参数隐藏按钮",
+            type: "boolean",
+            defaultValue: true,
+            tooltip: "在节点标题栏添加隐藏/显示参数按钮，保留参数值、图像预览和当前节点宽高；窄节点可用右键菜单操作。",
+            onChange: value => window.__ggApplyParameterToggle?.(value),
         },
         {
             id: `${SETTINGS_ID}.enableNodeCollapseButton`,

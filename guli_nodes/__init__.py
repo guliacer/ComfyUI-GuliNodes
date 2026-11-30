@@ -18,6 +18,7 @@ _NODE_MODULES = (
     "region_edit",
     "image_obfuscate",
     "video_tools",
+    "universal_media_loader",
     "lora_tools",
     "text_tools",
     "key_tools",

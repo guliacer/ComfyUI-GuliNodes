@@ -13,6 +13,10 @@ const HIDDEN_WIDGET_PREFIX = "ggHiddenLoRA";
 // custom widget，高度已经算进 node.computeSize()。autofit 再按内容定高一次会
 // 把用户拖动的高度压回去，所以整体跳过（宽度也交回原生）。
 const AUTOFIT_EXCLUDED_NODE_NAMES = new Set([
+    // 素材加载是固定视口；素材增减与视图切换均不得驱动外层尺寸。
+    "GG_UniversalMediaLoader",
+    "GG_UniversalMediaLoaderVideo",
+    "GG_UniversalMediaLoaderAudio",
     "GGTitleNode",
     "GGWorkflowTimer",
     "GGGroupControllerM",

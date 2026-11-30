@@ -1,3 +1,4 @@
+import { hasParameters, installParameterToggle, parameterToggleEnabled, readParametersHidden, setParametersHidden, setParameterToggleEnabled, syncParameterVisibility } from "./gg-parameter-visibility.js";
 import { isNodes2, watchNodeState } from "./gg-nodes2.js";
 import { app } from "../../scripts/app.js";
 import { ggIcon } from "./gg-ui-icons.js";
@@ -12,6 +13,8 @@ import {
 
 const SETTING_ID = "GuliNodes.enablePortListToggle";
 const COLLAPSE_SETTING_ID = "GuliNodes.enableNodeCollapseButton";
+const PARAMETER_SETTING_ID = "GuliNodes.enableParameterToggle";
+const PARAMETER_TOP_BUTTON_ID = "gg-parameter-toggle-button";
 const PIN_SETTING_ID = "GuliNodes.enableNodePinButton";
 const COLLAPSE_WIDTH_SETTING_ID = "GuliNodes.nodeCollapseWidthPadding";
 const STATE_PROPERTY = "_gg_port_list_hidden";
@@ -22,6 +25,7 @@ const MULTILINE_HEIGHT_PROPERTY = "_gg_multiline_heights";
 // 拖动尺寸手势标志的兜底超时：松手后若再无 onResize 可消费，标志必须自动失效，
 // 否则后续任何布局引起的尺寸变化都会被误判为用户手动调整。
 const RESIZE_GESTURE_TIMEOUT_MS = 3000;
+let multilineResizeNode = null;
 const TOP_BUTTON_ID = "gg-port-list-toggle-button";
 const COLLAPSE_TOP_BUTTON_ID = "gg-node-collapse-button";
 const PIN_TOP_BUTTON_ID = "gg-node-pin-button";
@@ -37,7 +41,7 @@ const BUTTON_HIT_PADDING = 3;
 // 与节点原生标题按钮（如子图查看按钮）之间的横向间距。
 const NATIVE_BUTTON_GAP = 6;
 // 设计稿 4:259 标题栏按钮三档降级阈值（展开态节点宽度）。
-const TITLE_BUTTON_FULL_WIDTH = 300;          // ≥300 三枚全显
+const TITLE_BUTTON_FULL_WIDTH = 300;          // ≥300 四枚全显
 const TITLE_BUTTON_NO_PIN_WIDTH = 240;        // 240–299 撤置顶（低频），留折叠+端口
 const TITLE_BUTTON_COLLAPSE_ONLY_WIDTH = 180; // 180–239 只留折叠（唯一有状态回报）
 // <180 一枚都不画，功能全部收进右键菜单
@@ -59,6 +63,7 @@ let featureEnabled = false;
 let collapseFeatureEnabled = true;
 let pinFeatureEnabled = true;
 let topButton = null;
+let parameterTopButton = null;
 let collapseTopButton = null;
 let collapseTopHost = null;
 let collapseSettingsButton = null;
@@ -168,14 +173,14 @@ function readManualHeightMap(node) {
         : {};
 }
 
-function writeManualHeightMap(node, map) {
+function writeManualHeightMap(node, map, notify = true) {
     if (!node) return;
     if (!node.properties || typeof node.properties !== "object") node.properties = {};
     const keys = Object.keys(map);
     if (keys.length) node.properties[MULTILINE_HEIGHT_PROPERTY] = map;
     else delete node.properties[MULTILINE_HEIGHT_PROPERTY];
     // properties 的变更需要触发一次图变更才会被序列化保存。
-    node.graph?.change?.();
+    if (notify) node.graph?.change?.();
 }
 
 // 把记忆里的手动高度应用到文本控件。这是文本框高度唯一的常规来源：
@@ -219,14 +224,62 @@ function trackManualResize(node) {
     const textWidgets = getMultilineWidgets(node);
     if (!anchor || !textWidgets.length) return;
     const delta = (Number(node.size?.[1]) || 0) - anchor.height;
-    const perWidgetDelta = delta / textWidgets.length;
+    const visibleText = textWidgets.filter(widget => widgetIsVisible(widget, node));
+    const perWidgetDelta = visibleText.length ? delta / visibleText.length : 0;
+    const memory = readManualHeightMap(node);
     for (let index = 0; index < textWidgets.length; index++) {
         const widget = textWidgets[index];
         const base = anchor.heights.get(widget) ?? DEFAULT_MULTILINE_WIDGET_HEIGHT;
-        const next = normalizeMultilineHeight(base + perWidgetDelta);
+        const next = Math.max(MIN_MULTILINE_WIDGET_HEIGHT, base + (visibleText.includes(widget) ? perWidgetDelta : 0));
         widget._ggPortListTextHeight = next;
         syncMultilineWidgetElement(widget, next);
+        memory[getMultilineMemoryKey(widget, index)] = next;
     }
+    // 工作流可能在 pointerup 之前保存；每次真实拖动都同步序列化副本，
+    // 不触发 graph.change，避免自动保存反过来结束正在进行的手势。
+    writeManualHeightMap(node, memory, false);
+    node._ggPortListUserSize = readNodeSize(node);
+}
+
+function finishManualMultilineResize(node) {
+    const canvas = app.canvas || globalThis.LGraphCanvas?.active_canvas;
+    if (!node?._ggPortListUserResizeGesture || canvas?.resizing_node === node) return;
+    node._ggPortListUserResizeGesture = false;
+    node._ggPortListUserResizeGestureAt = undefined;
+    if (multilineResizeNode === node) multilineResizeNode = null;
+    settleManualMultilineHeight(node);
+}
+
+// 只从 onConfigure 的存档恢复一次，绝不从首帧布局尺寸反推。
+// 旧存档没有逐文本框高度时，将存档里多出的可用空间分给可见文本框。
+function restoreSavedMultilineSize(node, info) {
+    const saved = info?.size;
+    if (!featureEnabled || isNodes2() || !readHiddenState(node) || !saved || saved.length < 2
+        || ![Number(saved[0]), Number(saved[1])].every(value => Number.isFinite(value) && value > 0)
+        || !getMultilineWidgets(node).length) return;
+    const size = [Number(saved[0]), Number(saved[1])];
+    node._ggPortListUserSize = size;
+    node._ggPortListAutoSizeBeforeHide = size.slice();
+    node._ggPortListManualSizeObserved = true;
+    node._ggPortListLastPluginSize = size.slice();
+    ensureMultilineWidgetLayout(node);
+    compactVisibleWidgets(node);
+    const memory = readManualHeightMap(node);
+    const widgets = getMultilineWidgets(node);
+    const missing = widgets.filter((widget, index) => widgetIsVisible(widget, node)
+        && !(Number(memory[getMultilineMemoryKey(widget, index)]) >= MIN_MULTILINE_WIDGET_HEIGHT));
+    if (missing.length) {
+        const extra = Math.max(0, size[1] - (getWidgetContentHeight(node) ?? size[1])) / missing.length;
+        for (let index = 0; index < widgets.length; index++) {
+            const widget = widgets[index];
+            if (missing.includes(widget)) memory[getMultilineMemoryKey(widget, index)] = getMultilineWidgetHeight(widget) + extra;
+        }
+        writeManualHeightMap(node, memory, false);
+        applyMultilineMemory(node);
+        compactVisibleWidgets(node);
+    }
+    markHiddenLayoutPending(node);
+    writeNodeSize(node, size);
 }
 
 // 拖动结束的一次性结算：把拖动后的最终文本框高度写入持久记忆。
@@ -516,6 +569,7 @@ function computeTitleButtons(node) {
     if (collapsed) {
         return {
             port: null,
+            parameters: null,
             collapse: anchoredButtonRect(rightAnchorForNode(node, titleHeight), titleHeight, baseSize),
             pin: null,
         };
@@ -526,30 +580,32 @@ function computeTitleButtons(node) {
     const officialPin = hostHasOfficialPin(node);
 
     // 三档降级（宽松 → 严格）。
-    const fullTier = width >= TITLE_BUTTON_FULL_WIDTH;            // ≥300 三枚全显
+    const fullTier = width >= TITLE_BUTTON_FULL_WIDTH;            // ≥300 四枚全显
     const midTier = width >= TITLE_BUTTON_NO_PIN_WIDTH;           // 240–299 撤置顶
     const smallTier = width >= TITLE_BUTTON_COLLAPSE_ONLY_WIDTH;  // 180–239 只留折叠
 
     const showPin = fullTier && !officialPin && pinFeatureEnabled;
     // 端口按钮常显（无端口时由 drawPortListButton 画 34% 禁用态）
     const showPort = featureEnabled && midTier;
+    const showParameters = parameterToggleEnabled() && midTier && hasParameters(node);
     const showCollapse = collapseFeatureEnabled && smallTier;     // 180+ 保留折叠
 
-    if (!showPin && !showPort && !showCollapse) {
+    if (!showPin && !showPort && !showCollapse && !showParameters) {
         // <180 一枚都不画，功能收进右键菜单（见 installNode 的 getExtraMenuOptions）。
-        return { port: null, collapse: null, pin: null };
+        return { port: null, parameters: null, collapse: null, pin: null };
     }
 
     // 180–239 档：唯一有状态回报的折叠按钮缩到 16px。
     const size = smallTier && !midTier ? Math.min(TITLE_BUTTON_SHRINK_SIZE, baseSize) : baseSize;
     const right = rightAnchorForNode(node, titleHeight);
 
-    // 自右向左依次排布：端口 → 折叠 → 置顶。
+    // 自右向左依次排布：端口 → 参数 → 折叠 → 置顶。
     const present = [];
     if (showPort) present.push("port");
+    if (showParameters) present.push("parameters");
     if (showCollapse) present.push("collapse");
     if (showPin) present.push("pin");
-    const rects = { port: null, collapse: null, pin: null };
+    const rects = { port: null, parameters: null, collapse: null, pin: null };
     let cursor = right;
     for (const key of present) {
         const rect = anchoredButtonRect(cursor, titleHeight, size);
@@ -868,7 +924,7 @@ function getWidgetLayoutFingerprint(node) {
         width,
         widgets: widgets.map((widget) => [
             widget,
-            comparableNumber(widget?.computedHeight),
+            isMultilineWidget(widget) ? getMultilineWidgetHeight(widget) : comparableNumber(widget?.computedHeight),
             comparableNumber(widget?.height),
             widget?.hidden === true,
             widget?.type || "",
@@ -1093,7 +1149,11 @@ function getWidgetContentHeight(node, multilineHeightOverride = null) {
     for (const widget of widgets) {
         if (!widgetIsVisible(widget, node)) continue;
         const widgetY = Number(widget.y);
-        const y = Number.isFinite(widgetY) ? Math.max(0, widgetY - widgetOffset) : nextY;
+        // 拖小的下限要把所有控件按最小高度重新排一次，不能沿用拉高后的 y；
+        // 多文本框后面的旧 y 会把前面已释放的空间再次算进硬下限。
+        const y = Number.isFinite(multilineHeightOverride)
+            ? nextY
+            : Number.isFinite(widgetY) ? Math.max(0, widgetY - widgetOffset) : nextY;
         const height = isMultilineWidget(widget) && Number.isFinite(multilineHeightOverride)
             ? Math.max(MIN_MULTILINE_WIDGET_HEIGHT, multilineHeightOverride)
             : getWidgetHeight(widget, width, node);
@@ -1194,6 +1254,7 @@ function applyHiddenNodeSize(node) {
     if (!node || isNodeCollapsed(node) || !nodeHasPorts(node) || !readHiddenState(node)) return;
     const current = readNodeSize(node);
     if (!current) return;
+    finishManualMultilineResize(node);
 
     // While the user is actively dragging the node edge, suspend the automatic
     // compact sizing; the one-shot settlement after the gesture decides the
@@ -1216,7 +1277,13 @@ function applyHiddenNodeSize(node) {
         arrangeWidgetsWithoutPorts(node);
         fitMultilineWidgetsToNode(node);
         compactVisibleWidgets(node);
-        node._ggPortListLastPluginSize = [...current];
+        // 原生 arrange 的全端口测量会临时增加一行高度；只能在最终紧凑布局后
+        // 按「真实内容 / 用户或存档基线」恢复，不能把这段中间高度再次认领。
+        const owned = node._ggPortListUserSize;
+        const settled = owned
+            ? writeNodeSize(node, [owned[0], Math.max(owned[1], getCompactNodeHeight(node) || 0)])
+            : readNodeSize(node);
+        node._ggPortListLastPluginSize = settled || [...current];
         return;
     }
 
@@ -1261,6 +1328,7 @@ function restoreHiddenNodeSize(node) {
     delete node._ggPortListAutoSized;
     delete node._ggPortListManualSizeObserved;
     delete node._ggPortListCompactSize;
+    delete node._ggPortListUserSize;
     delete node._ggPortListLayoutPending;
     setMultilineManualState(node, false);
 }
@@ -1448,12 +1516,12 @@ function paintTitleButton(ctx, rect, skin, alpha) {
 
 function titleButtonState(node, key, active) {
     const palette = titleButtonPalette();
-    const hovered = key === "port"
+    const hovered = key === "parameters" ? node._ggParametersButtonHovered === true : key === "port"
         ? node._ggPortListButtonHovered === true
         : key === "collapse"
             ? node._ggPortListCollapseButtonHovered === true
             : node._ggPortListPinButtonHovered === true;
-    const pressed = key === "port"
+    const pressed = key === "parameters" ? false : key === "port"
         ? node._ggPortListButtonPressed === true
         : key === "collapse"
             ? node._ggPortListCollapseButtonPressed === true
@@ -1471,6 +1539,22 @@ function drawPortListButton(node, ctx) {
     const { skin } = titleButtonState(node, "port", hidden);
     paintTitleButton(ctx, rect, enabled ? skin : { ...skin, fill: null, stroke: null, icon: titleButtonPalette().muted }, enabled ? 1 : 0.34);
     drawEyeIcon(ctx, rect.x + rect.width / 2, rect.y + rect.height / 2, hidden);
+    ctx.restore();
+}
+
+function drawParameterButton(node, ctx) {
+    const rect = computeTitleButtons(node).parameters;
+    if (!ctx || !rect) return;
+    const hidden = readParametersHidden(node);
+    const { skin } = titleButtonState(node, "parameters", hidden);
+    paintTitleButton(ctx, rect, skin, 1);
+    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    ctx.beginPath();
+    for (const [dy, dx] of [[-4, -2], [0, 3], [4, -1]]) {
+        ctx.moveTo(x - 5.5, y + dy); ctx.lineTo(x + 5.5, y + dy);
+        ctx.moveTo(x + dx, y + dy - 1.7); ctx.lineTo(x + dx, y + dy + 1.7);
+    }
+    ctx.stroke();
     ctx.restore();
 }
 
@@ -1566,6 +1650,8 @@ function drawNativeButtonDivider(node, ctx) {
 
 function refreshNode(node) {
     if (!node) return;
+    installParameterToggle(node);
+    syncParameterVisibility(node);
     if (isNodes2()) { syncVueTitle(node); return; }
     // 统一折叠宽度：无论节点是被我们的按钮、原生双击还是加载工作流带入折叠状态，
     // 都在这里对齐 getter（折叠装、展开撤），确保所有折叠节点等宽。
@@ -1644,7 +1730,23 @@ function drawNodeWithPortToggle(node, draw) {
     }
 }
 
+// 条件控件可能在 loadedGraphNode 的延迟回调或原始绘制钩子中才隐藏。
+// 只在布局指纹改变时同步，避免把隐藏行的旧 y 留给后续控件和高度测量。
+function syncChangedMultilineLayout(node) {
+    if (!isMultilineLayoutActive(node) || !getMultilineWidgets(node).length
+        || node._ggPortListUserResizeGesture === true || node._ggPortListApplyingSize) return;
+    if (!sameWidgetLayoutFingerprint(node._ggPortListWidgetLayoutFingerprint, getWidgetLayoutFingerprint(node))) {
+        markHiddenLayoutPending(node);
+        applyHiddenNodeSize(node);
+    } else if (node._ggPortListUserSize) {
+        const owned = node._ggPortListUserSize;
+        writeNodeSize(node, [owned[0], Math.max(owned[1], getCompactNodeHeight(node) || 0)]);
+    }
+}
+
 function drawNodeWithPortButton(node, ctx, draw) {
+    finishManualMultilineResize(node);
+    syncParameterVisibility(node);
     if (isNodes2()) return draw();
     syncCollapsedWidth(node);
     if (!node || node._ggPortListDrawingInProgress === true) return draw();
@@ -1654,14 +1756,18 @@ function drawNodeWithPortButton(node, ctx, draw) {
     // outermost hook may project ports or paint the custom title buttons.
     node._ggPortListDrawingInProgress = true;
     try {
+        syncChangedMultilineLayout(node);
         const result = drawNodeWithPortToggle(node, draw);
         if (featureEnabled && !isNodeCollapsed(node)) drawPortListButton(node, ctx);
+        drawParameterButton(node, ctx);
         drawCollapseButton(node, ctx);
         drawPinButton(node, ctx);
         drawNativeButtonDivider(node, ctx);
         return result;
     } finally {
+        syncChangedMultilineLayout(node);
         node._ggPortListDrawingInProgress = false;
+        syncParameterVisibility(node);
     }
 }
 
@@ -1718,6 +1824,9 @@ function scheduleCanvasDrawingPatch() {
 
 
 function syncVueTitle(node, enabled = isNodes2()) {
+    // clear / 重载后节点 ID 会复用，旧实例的定时同步不能改写新节点的按钮。
+    if (node.graph?.getNodeById && node.graph.getNodeById(node.id) !== node) return;
+    syncParameterVisibility(node);
     syncCollapsedWidth(node);
     const element = document.querySelector('.lg-node[data-node-id="' + CSS.escape(String(node.id)) + '"]');
     if (!element) return;
@@ -1732,9 +1841,14 @@ function syncVueTitle(node, enabled = isNodes2()) {
     const header = element.querySelector(".lg-node-header > div");
     if (!header) return;
     let actions = header.querySelector(".gg-vue-title-actions");
+    if (actions && actions._ggTitleActionOwner !== node) {
+        actions.remove();
+        actions = null;
+    }
     if (!actions) {
         ensureGGDesign();
         actions = document.createElement("span");
+        actions._ggTitleActionOwner = node;
         actions.className = "gg-surface gg-vue-title-actions";
         applySurface(actions);
         Object.assign(actions.style, { display: "inline-flex", gap: "3px", flex: "0 0 auto" });
@@ -1754,13 +1868,19 @@ function syncVueTitle(node, enabled = isNodes2()) {
             });
             actions.append(button);
         };
+        add("parameters", "body", () => setParametersHidden(node, !readParametersHidden(node)));
         add("ports", "eye", () => setHiddenState(node, !readHiddenState(node)));
         add("pin", "pin", () => setNodePinned(node, !isNodePinned(node)));
         header.append(actions);
     }
+    const parameters = actions.querySelector('[data-gg-action="parameters"]');
+    parameters.style.display = parameterToggleEnabled() && hasParameters(node) && !isNodeCollapsed(node) ? "" : "none";
+    parameters.title = readParametersHidden(node) ? "显示参数" : "隐藏参数";
+    parameters.setAttribute("aria-label", parameters.title);
+    parameters.setAttribute("aria-pressed", String(readParametersHidden(node)));
     const ports = actions.querySelector('[data-gg-action="ports"]');
     ports.style.display = featureEnabled && nodeHasPorts(node) && !isNodeCollapsed(node) ? "" : "none";
-    ports.title = readHiddenState(node) ? "显示端口列表" : "隐藏端口列表";
+    ports.title = readHiddenState(node) ? "显示端口" : "隐藏端口";
     ports.setAttribute("aria-label", ports.title);
     ports.setAttribute("aria-pressed", String(readHiddenState(node)));
     const pin = actions.querySelector('[data-gg-action="pin"]');
@@ -1789,9 +1909,40 @@ function installNode(node) {
     node._ggPortListHidden = readHiddenState(node);
     cachePortState(node);
 
+    const originalConfigure = node.onConfigure;
+    node.onConfigure = function (info, ...args) {
+        restoreWidgetLayout(this);
+        this._ggPortListHidden = info?.properties?.[STATE_PROPERTY] === true;
+        if (!this._ggPortListHidden && this.properties) delete this.properties[STATE_PROPERTY];
+        this._ggPortListResizeAnchor = undefined;
+        this._ggPortListUserResizeGesture = false;
+        delete this._ggPortListAutoSizeBeforeHide;
+        delete this._ggPortListManualSizeObserved;
+        delete this._ggPortListUserSize;
+        delete this._ggPortListLastPluginSize;
+        const result = originalConfigure?.call(this, info, ...args);
+        restoreSavedMultilineSize(this, info);
+        return result;
+    };
+    const originalSerialize = node.serialize;
+    if (typeof originalSerialize === "function") node.serialize = function (...args) {
+        finishManualMultilineResize(this);
+        return originalSerialize.apply(this, args);
+    };
+
     const originalSetSize = node.setSize;
     if (typeof originalSetSize === "function" && !originalSetSize[NODE_RESIZE_PATCHED]) {
         const wrappedSetSize = function (...args) {
+            const canvas = app.canvas || globalThis.LGraphCanvas?.active_canvas;
+            const userResizing = canvas?.resizing_node === this;
+            if (!this._ggPortListApplyingSize && userResizing) beginManualResizeAnchor(this);
+            const owned = this._ggPortListUserSize;
+            if (!this._ggPortListApplyingSize && !userResizing && isMultilineLayoutActive(this)
+                && owned && args[0]?.length >= 2) {
+                // 其它节点扩展也可能在读档 / 绘制后贴合高度。仍只认真实内容和
+                // 用户基线，不能把原生测量时的标题 / 隐藏行余量记成新用户尺寸。
+                args[0] = [owned[0], Math.max(owned[1], getWidgetContentHeight(this) || 0)];
+            }
             const result = originalSetSize.apply(this, args);
             if (!this._ggPortListApplyingSize) markManualResizeIfNeeded(this);
             return result;
@@ -1809,6 +1960,7 @@ function installNode(node) {
             if (userResizing) {
                 this._ggPortListUserResizeGesture = true;
                 this._ggPortListUserResizeGestureAt = Date.now();
+                if (isMultilineLayoutActive(this)) multilineResizeNode = this;
                 // Any drag that touches a node with textareas changes what the
                 // textareas will look like afterwards, so the "user owns the
                 // size" flag applies in both layouts; it only blocks the
@@ -1851,6 +2003,7 @@ function installNode(node) {
     if (typeof originalComputeSize === "function" && !originalComputeSize[NODE_COMPUTE_SIZE_PATCHED]) {
         node._ggPortListOriginalComputeSize = originalComputeSize;
         const wrappedComputeSize = function (...args) {
+            if ((app.canvas || globalThis.LGraphCanvas?.active_canvas)?.resizing_node === this) beginManualResizeAnchor(this);
             const computed = originalComputeSize.apply(this, args);
             if (isNodes2()) return computed;
             const canvas = app.canvas || globalThis.LGraphCanvas?.active_canvas;
@@ -1872,6 +2025,10 @@ function installNode(node) {
                         Math.max(MIN_NODE_HEIGHT, minimumHeight),
                     ];
                 }
+            }
+            const owned = this._ggPortListUserSize;
+            if (!resizing && isMultilineLayoutActive(this) && owned) {
+                return [Number(computed?.[0]) || owned[0], Math.max(owned[1], getWidgetContentHeight(this) || 0)];
             }
             const lockedSize = this._ggPortListAutoSized && this._ggPortListLastPluginSize;
             if (!shouldLockHiddenNodeSize({
@@ -1904,6 +2061,12 @@ function installNode(node) {
         const event = args[0];
         const position = args[1];
         const buttonRects = getNodeButtonRects(this);
+        if (parameterToggleEnabled() && isInsideRect(buttonRects.parameters, position, event)) {
+            setParametersHidden(this, !readParametersHidden(this));
+            this._ggParametersButtonHovered = true;
+            event?.stopPropagation?.();
+            return true;
+        }
         if (pinFeatureEnabled && isInsideRect(buttonRects.pin, position, event)) {
             setNodePinned(this, !isNodePinned(this));
             this._ggPortListNodeHovered = true;
@@ -1947,37 +2110,43 @@ function installNode(node) {
         const position = args[1];
         const hasPorts = featureEnabled && !isNodeCollapsed(this) && nodeHasPorts(this);
         const rects = getNodeButtonRects(this);
+        const parametersHovered = parameterToggleEnabled() && isInsideRect(rects.parameters, position, event);
         const hovered = hasPorts && isInsideRect(rects.port, position, event);
         const collapseHovered = collapseFeatureEnabled && isInsideRect(rects.collapse, position, event);
         const pinHovered = pinFeatureEnabled && isInsideRect(rects.pin, position, event);
         const nodeHovered = (collapseFeatureEnabled || pinFeatureEnabled || hasPorts) && (
             isInsideNode(this, position, event) || getCanvasHoveredNode() === this
         );
-        const stateChanged = hovered !== (this._ggPortListButtonHovered === true)
+        const stateChanged = parametersHovered !== (this._ggParametersButtonHovered === true)
+            || hovered !== (this._ggPortListButtonHovered === true)
             || collapseHovered !== (this._ggPortListCollapseButtonHovered === true)
             || pinHovered !== (this._ggPortListPinButtonHovered === true)
             || nodeHovered !== (this._ggPortListNodeHovered === true);
+        this._ggParametersButtonHovered = parametersHovered;
         this._ggPortListButtonHovered = hovered;
         this._ggPortListCollapseButtonHovered = collapseHovered;
         this._ggPortListPinButtonHovered = pinHovered;
         this._ggPortListNodeHovered = nodeHovered;
-        if (pinHovered) {
+        if (parametersHovered) {
+            showButtonTooltip(readParametersHidden(this) ? "显示参数" : "隐藏参数", event);
+        } else if (pinHovered) {
             showButtonTooltip(isNodePinned(this) ? "取消固定" : "固定节点", event);
         } else if (collapseHovered) {
             showButtonTooltip(isNodeCollapsed(this) ? "恢复节点" : "折叠节点", event);
         } else if (hovered) {
-            showButtonTooltip(readHiddenState(this) ? "显示输入输出列表" : "隐藏输入输出列表", event);
+            showButtonTooltip(readHiddenState(this) ? "显示端口" : "隐藏端口", event);
         } else {
             hideButtonTooltip();
         }
         if (stateChanged) this.setDirtyCanvas?.(true, false);
-        if (collapseHovered || hovered || pinHovered) return true;
+        if (parametersHovered || collapseHovered || hovered || pinHovered) return true;
         return originalMouseMove?.apply(this, args);
     };
 
     const originalMouseLeave = node.onMouseLeave;
     node.onMouseLeave = function (...args) {
-        if (this._ggPortListButtonHovered || this._ggPortListCollapseButtonHovered || this._ggPortListPinButtonHovered || this._ggPortListNodeHovered) {
+        if (this._ggParametersButtonHovered || this._ggPortListButtonHovered || this._ggPortListCollapseButtonHovered || this._ggPortListPinButtonHovered || this._ggPortListNodeHovered) {
+            this._ggParametersButtonHovered = false;
             this._ggPortListButtonHovered = false;
             this._ggPortListCollapseButtonHovered = false;
             this._ggPortListPinButtonHovered = false;
@@ -2013,7 +2182,11 @@ function installNode(node) {
             const rects = computeTitleButtons(this);
             const hasPorts = featureEnabled && !isNodeCollapsed(this) && nodeHasPorts(this);
             const collapseLabel = isNodeCollapsed(this) ? "恢复节点" : "折叠节点";
-            const portLabel = readHiddenState(this) ? "显示输入输出列表" : "隐藏输入输出列表";
+            const portLabel = readHiddenState(this) ? "显示端口" : "隐藏端口";
+            const parameterLabel = readParametersHidden(this) ? "显示参数" : "隐藏参数";
+            if (parameterToggleEnabled() && hasParameters(this) && !isNodeCollapsed(this) && !rects.parameters && !has(parameterLabel)) {
+                opts.push({ content: parameterLabel, callback: () => setParametersHidden(this, !readParametersHidden(this)) });
+            }
             const pinLabel = isNodePinned(this) ? "取消固定节点" : "固定节点";
             if (collapseFeatureEnabled && !rects.collapse && !has(collapseLabel)) {
                 opts.push({
@@ -2066,7 +2239,7 @@ function refreshAllNodes() {
 
 function updateTopButton() {
     if (!topButton) return;
-    const title = featureEnabled ? "关闭节点输入输出列表按钮" : "启用节点输入输出列表按钮";
+    const title = featureEnabled ? "关闭端口显示按钮" : "启用端口显示按钮";
     topButton.title = title;
     topButton.setAttribute("aria-label", title);
     topButton.setAttribute("aria-pressed", featureEnabled ? "true" : "false");
@@ -2091,6 +2264,7 @@ function updateCollapseTopButton() {
 }
 
 function placeTopButton() {
+    placeParameterTopButton();
     if (!topButton) return;
     if (window.__ggMountTopGroup?.(topButton)) return;
     const host = document.getElementById("gg-toolbar-top-switch");
@@ -2215,6 +2389,55 @@ function createTopButton() {
     };
     topHostObserver = new MutationObserver(schedulePlace);
     topHostObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+function updateParameterTopButton() {
+    if (!parameterTopButton) return;
+    const enabled = parameterToggleEnabled();
+    const title = enabled ? "关闭节点参数隐藏按钮" : "启用节点参数隐藏按钮";
+    parameterTopButton.title = title;
+    parameterTopButton.setAttribute("aria-label", title);
+    parameterTopButton.setAttribute("aria-pressed", String(enabled));
+    parameterTopButton.classList.toggle("active", enabled);
+    parameterTopButton.classList.toggle("gg-state-on", enabled);
+    parameterTopButton.classList.toggle("gg-state-off", !enabled);
+}
+
+function placeParameterTopButton() {
+    if (!parameterTopButton) return;
+    if (window.__ggMountTopGroup?.(parameterTopButton)) return;
+    const host = document.getElementById("gg-toolbar-top-switch");
+    if (host) {
+        if (parameterTopButton.parentElement !== host) host.append(parameterTopButton);
+        parameterTopButton.style.display = "inline-flex";
+    }
+}
+
+function createParameterTopButton() {
+    if (parameterTopButton) return;
+    parameterTopButton = document.createElement("button");
+    parameterTopButton.id = PARAMETER_TOP_BUTTON_ID;
+    parameterTopButton.type = "button";
+    parameterTopButton.className = "gg-toolbar-top-button gg-ui-top-button gg-parameter-top-button";
+    parameterTopButton.style.cssText = TOP_BUTTON_CSS;
+    parameterTopButton.style.display = "none";
+    parameterTopButton.innerHTML = ggIcon("body", 18);
+    parameterTopButton.addEventListener("click", async event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const next = !parameterToggleEnabled();
+        applyParameterFeatureEnabled(next);
+        await setSettingValue(PARAMETER_SETTING_ID, next);
+    });
+    document.body.append(parameterTopButton);
+    updateParameterTopButton();
+    placeParameterTopButton();
+}
+
+function applyParameterFeatureEnabled(value) {
+    setParameterToggleEnabled(value, getGraphNodes());
+    updateParameterTopButton();
+    refreshAllNodes();
 }
 
 function installCollapseSettingsStyles() {
@@ -2501,6 +2724,7 @@ function applyPinFeatureEnabled(value) {
     refreshAllNodes();
 }
 
+window.__ggApplyParameterToggle = applyParameterFeatureEnabled;
 window.__ggApplyPortListToggle = applyFeatureEnabled;
 window.__ggApplyNodeCollapseButton = applyCollapseFeatureEnabled;
 window.__ggApplyNodePinButton = applyPinFeatureEnabled;
@@ -2527,15 +2751,26 @@ app.registerExtension({
         featureEnabled = getSettingValue(SETTING_ID, false) !== false;
         collapseFeatureEnabled = getSettingValue(COLLAPSE_SETTING_ID, true) !== false;
         pinFeatureEnabled = getSettingValue(PIN_SETTING_ID, true) !== false;
+        setParameterToggleEnabled(getSettingValue(PARAMETER_SETTING_ID, true), getGraphNodes());
         collapseFixedWidth = normalizeCollapseWidth(
             getSettingValue(COLLAPSE_WIDTH_SETTING_ID, COLLAPSE_WIDTH_DEFAULT),
         );
         scheduleCanvasDrawingPatch();
+        createParameterTopButton();
         createTopButton();
         createCollapseTopButton();
         createPinTopButton();
         refreshAllNodes();
 
+        // 原生画布在 pointerup 后不保证再发 onResize；在原生监听器结束后结算，
+        // 绘制与序列化也有兜底，工作流切换不依赖下一次布局事件。
+        const finishResize = () => {
+            const node = multilineResizeNode;
+            if (node) setTimeout(() => finishManualMultilineResize(node), 0);
+        };
+        document.addEventListener("pointerup", finishResize, true);
+        document.addEventListener("pointercancel", finishResize, true);
+        window.addEventListener("blur", finishResize);
         document.addEventListener("pointerdown", (event) => {
             if (!collapseSettingsPanel || collapseSettingsPanel.style.display !== "block") return;
             if (collapseSettingsPanel.dataset.ggTopDetailPanel === "true") return;

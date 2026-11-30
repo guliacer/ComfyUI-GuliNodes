@@ -92,6 +92,7 @@ registerTitleDisplayNode(TIMER_NODE_NAME, {
   category: "GuliNodes/工作流",
   getText: displayText,
   allowVertical: false,
+  allowEditing: false,
   defaultSize: [760, 280],
   defaults: { "字体颜色": "" },
   fields: [{ name: "展示内容", defaultValue: DISPLAY_OPTIONS[0], type: "combo", values: DISPLAY_OPTIONS }],

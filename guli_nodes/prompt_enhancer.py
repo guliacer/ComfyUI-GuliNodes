@@ -27,6 +27,8 @@ from PIL import Image
 
 import folder_paths
 
+from .final_prompt import capture_final_prompt
+
 from .qwen_pe_prompts import (
     API_MODE_LINE,
     FINAL_LANGUAGE_RULE_EN,
@@ -1780,13 +1782,13 @@ OUT_JSON = "提示词JSON"
 OUT_REVERSE = "是否反推"
 
 
-def _run(kwargs: dict, method_override: str | None = None) -> tuple[str, str, bool]:
+def _run(kwargs: dict, method_override: str | None = None, node_id=None) -> tuple[str, str, bool]:
     images = kwargs.get(IMAGE_PREFIX)
     if not isinstance(images, dict):
         images = {
             f"{IMAGE_PREFIX}{i}": kwargs.get(f"{IMAGE_PREFIX}{i}") for i in range(1, MAX_IMAGES + 1)
         }
-    return _enhance(
+    result = _enhance(
         prompt=kwargs.get(P_PROMPT, ""),
         task_mode=kwargs.get(P_TASK, MODE_AUTO),
         language=kwargs.get(P_LANG, "中文"),
@@ -1810,6 +1812,10 @@ def _run(kwargs: dict, method_override: str | None = None) -> tuple[str, str, bo
         direction=kwargs.get(P_DIRECTION, DIRECTION_NONE),
         images=images,
     )
+    # result[0] 是真正输出的增强提示词（运行时产物，静态图里看不到）。
+    # 上报给「保存提示词 TXT」，按节点 ID 精确关联，避免把旁支文本混进来。
+    capture_final_prompt(result[0], node_id, "输出提示词")
+    return result
 
 
 _DESCRIPTION = (
@@ -1976,15 +1982,15 @@ class _PromptEnhancerLegacy:
             required = _legacy_required()
         else:
             required = _legacy_local_required(cls.METHOD)
-        return {"required": required, "optional": optional}
+        return {"required": required, "optional": optional, "hidden": {"unique_id": "UNIQUE_ID"}}
 
     RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
     RETURN_NAMES = (OUT_PROMPT, OUT_JSON, OUT_REVERSE)
     FUNCTION = "enhance"
     CATEGORY = CATEGORY
 
-    def enhance(self, **kwargs):
-        return _run(kwargs, self.METHOD)
+    def enhance(self, unique_id=None, **kwargs):
+        return _run(kwargs, self.METHOD, node_id=unique_id)
 
 
 if io is not None:
@@ -2009,11 +2015,12 @@ if io is not None:
                     io.String.Output(display_name=OUT_JSON, tooltip="含 rewritten_prompt / wh_ratio / ratio_follow，可直接喂给尺寸解析节点。"),
                     io.Boolean.Output(display_name=OUT_REVERSE, tooltip="本次是否走反推（接图且需求留空）。"),
                 ],
+                hidden=[io.Hidden.unique_id],
             )
 
         @classmethod
         def execute(cls, **kwargs):
-            return io.NodeOutput(*_run(kwargs, cls.METHOD))
+            return io.NodeOutput(*_run(kwargs, cls.METHOD, node_id=cls.hidden.unique_id))
 
     class GGPromptEnhancer(_PromptEnhancerV3):
         METHOD = None

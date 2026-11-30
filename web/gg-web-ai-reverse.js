@@ -17,9 +17,9 @@ const MIN_NODE_WIDTH = 520;
 const MIN_PANEL_WIDTH = 200;
 const MIN_PANEL_HEIGHT = 360;
 const MAX_PANEL_HEIGHT = 1500;
-// 与 guli_nodes/web_ai_tools.py 里「节点高度」的 default 同源（2026-11-06 改为 500）。
+// 与 guli_nodes/web_ai_tools.py 里「节点高度」的 default 同源（2026-11-26 改为 1100）。
 // widget 有值时以 widget 为准，这里只作参数缺失 / 非法值时的兜底。
-const DEFAULT_PANEL_HEIGHT = 500;
+const DEFAULT_PANEL_HEIGHT = 1100;
 const URL_BAR_HEIGHT = 28;
 // 节点底部提示条：仿「装 GuliNodes ↗」那种浅灰居中小字横条。
 // 它独立占一行，不挤压 iframe —— iframe 仍按「节点高度 - 地址栏」算，

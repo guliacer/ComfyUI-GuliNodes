@@ -1,3 +1,5 @@
+from .final_prompt import capture_final_prompt
+
 CLIP_TEXT_NODE_ID = "GGCLIPText"
 CLIP_TEXT_DISPLAY_NAME = "GG CLIP文本"
 class GGTextDisplayCopy:
@@ -32,6 +34,9 @@ class GGCLIPText:
                 "clip": ("CLIP", {"tooltip": "连接 CLIPLoader 的输出；本节点只编码文本，不在内部加载模型。"}),
                 "文本": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True, "tooltip": "需要编码为条件的提示词文本。"}),
             },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
         }
 
     RETURN_TYPES = ("CONDITIONING",)
@@ -40,10 +45,11 @@ class GGCLIPText:
     CATEGORY = "GuliNodes/文本"
     DESCRIPTION = "使用外接 CLIP 编码文本，不在节点内部加载或缓存模型。"
 
-    def encode(self, clip, 文本="") -> tuple:
+    def encode(self, clip, 文本="", unique_id=None) -> tuple:
         if clip is None:
             raise RuntimeError("未连接 CLIP：请连接上游 CLIPLoader 的输出。")
         text = 文本 or ""
+        capture_final_prompt(text, unique_id, "文本")
         tokens = clip.tokenize(text)
         return (clip.encode_from_tokens_scheduled(tokens),)
 

@@ -169,7 +169,10 @@ def _empty_latent(batch_size: int, width: int, height: int, device=None, dtype=t
             [max(1, int(batch_size)), 4, max(1, int(height)) // 8, max(1, int(width)) // 8],
             device=device,
             dtype=dtype,
-        )
+        ),
+        # 与原生 EmptyLatentImage 一致：声明当前网格按 8 倍压缩创建，
+        # 让采样器按模型实际压缩率调整；缺失时 Qwen 2.1 / Flux 2 会输出双倍宽高。
+        "downscale_ratio_spacial": 8,
     }
 
 
@@ -344,7 +347,7 @@ def _legacy_latent_mode_inputs():
 
 
 def _dimensions_from_latent(latent, scale: float, align_to_eight) -> tuple[int, int]:
-    """按输入 Latent 的空间尺寸 ×8 换算成像素宽高（与 GG Latent 的按Latent接入一致）。"""
+    """按 Latent 声明的空间压缩倍率换算像素宽高；缺省兼容历史 8 倍。"""
     if not isinstance(latent, dict) or not isinstance(latent.get("samples"), torch.Tensor):
         raise ValueError("按Latent接入模式必须连接有效的 LATENT 输入。")
     samples = latent["samples"]
@@ -352,8 +355,10 @@ def _dimensions_from_latent(latent, scale: float, align_to_eight) -> tuple[int, 
         raise ValueError("LATENT 的 samples 必须是四维张量（批量、通道、高度、宽度）。")
 
     scale = _positive_scale(scale)
-    width = align_to_eight(max(1, round(samples.shape[-1] * scale)) * 8)
-    height = align_to_eight(max(1, round(samples.shape[-2] * scale)) * 8)
+    downscale = latent.get("downscale_ratio_spacial")
+    downscale = _positive_scale(8 if downscale is None else downscale, "Latent 空间压缩倍率")
+    width = align_to_eight(max(1, round(samples.shape[-1] * scale)) * downscale)
+    height = align_to_eight(max(1, round(samples.shape[-2] * scale)) * downscale)
     return width, height
 
 

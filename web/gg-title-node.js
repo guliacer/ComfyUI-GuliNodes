@@ -211,6 +211,11 @@ function isTitleNode(node) {
   return Boolean(titleKind(node));
 }
 
+function canEditTitleNode(node) {
+  const kind = titleKind(node);
+  return Boolean(kind && kind.allowEditing !== false);
+}
+
 function getWidget(node, name) {
   return node.widgets?.find((widget) => widget?.name === name) ?? null;
 }
@@ -971,6 +976,7 @@ function closeNodePanel(canvas) {
 }
 
 function openNodePanel(node, canvas) {
+  if (!canEditTitleNode(node)) return;
   if (activeParameterPanelNode === node && isParameterPanelVisible()) {
     closeNodePanel(canvas);
     return;
@@ -1836,6 +1842,11 @@ function queueToolbarPosition(node, canvas) {
 
 function showToolbar(node, canvas) {
   if (!isTitleNode(node)) return;
+  // Dynamic displays can share rendering without exposing the title editor.
+  if (!canEditTitleNode(node)) {
+    hideToolbar();
+    return;
+  }
   if (isPendingTitlePlacementNode(node)) return;
   configureNode(node);
   activeTitleNode = node;
@@ -1860,13 +1871,13 @@ function isSelected(node) {
 }
 
 function refreshToolbarVisibility() {
-  if (activeTitleNode && isSelected(activeTitleNode)) {
+  if (canEditTitleNode(activeTitleNode) && isSelected(activeTitleNode)) {
     showToolbar(activeTitleNode, activeCanvas);
     return;
   }
 
   const selected = activeCanvas?.selected_nodes ?? app.canvas?.selected_nodes ?? {};
-  const nextNode = Object.values(selected).find((node) => isTitleNode(node));
+  const nextNode = Object.values(selected).find((node) => canEditTitleNode(node));
   if (nextNode) {
     showToolbar(nextNode, activeCanvas);
     return;
@@ -2092,6 +2103,7 @@ function installTitleBehavior(nodeType, kind) {
   const originalMenu = nodeType.prototype.getExtraMenuOptions;
   nodeType.prototype.getExtraMenuOptions = function (canvas, options = []) {
     originalMenu?.call(this, canvas, options);
+    if (!canEditTitleNode(this)) return options;
     options.unshift(
       {
         content: kind.getText ? "配置耗时显示" : "编辑标题文本",

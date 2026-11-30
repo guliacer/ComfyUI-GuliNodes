@@ -266,7 +266,6 @@ const AUTO_CLASSES = [
     "GGMemoryCleanup",
     "GGSaveImage",
     "GGSeedGenerator",
-    "GGTextFileLoad",
     "GGVideoCompress",
     "GGVideoLoad",
     "GGVideoLoadByPath",

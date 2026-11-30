@@ -684,6 +684,108 @@ def _gg_metadata_json(prompt=None, extra_pnginfo=None) -> str:
         return ""
 
 
+from .final_prompt import take_final_prompts, prompts_for_nodes
+from .final_prompt_hook import find_positive_prompt
+
+# 「保存提示词」用的输入键白名单：只认真正装提示词文本的控件，
+# 避免把「提示词增强 / 优化」这类配置节点的模型名、URL 也抓进来。
+_PROMPT_TEXT_INPUT_KEYS = ("文本", "text", "prompt", "提示词", "正向提示词", "负向提示词")
+
+
+def _prompt_node_order_key(node_id):
+    """按画布节点序号排序，保证多个提示词节点的合并顺序稳定。"""
+    text = str(node_id)
+    return (0, int(text)) if text.isdigit() else (1, text)
+
+
+def _is_conditioning_node(node):
+    """API 格式的节点是否产出 CONDITIONING（从 /object_info 的 class_type 查）。"""
+    class_type = node.get("class_type") if isinstance(node, dict) else None
+    if not class_type:
+        return False
+    try:
+        import nodes as _comfy_nodes
+
+        class_def = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+        types = getattr(class_def, "RETURN_TYPES", None) or ()
+        return any(str(t).upper().endswith("CONDITIONING") for t in types)
+    except Exception:
+        return False
+
+
+def _collect_workflow_prompt_text(prompt) -> str:
+    """取得真正送进采样器的提示词：优先用编码节点执行时上报的最终文本。
+
+    优化后的文本是 GGPromptEnhancer / GGTextConcat 等节点的运行时产物，
+    静态 prompt 字典里只有优化前的原文，因此优先取运行时捕获值；只有本次
+    工作流没有可捕获的编码节点时，才回退到标题含「提示词」的文本节点。
+    """
+    if not isinstance(prompt, dict):
+        return ""
+
+    def unique(texts):
+        result = []
+        for text in texts:
+            value = str(text).strip()
+            if value and value not in result:
+                result.append(value)
+        return result
+
+    # 首选：从采样器正向输入反向追踪连线，按节点 ID 精确取回运行时终值。
+    # 不认节点类型/标题，正向链路之外（负向、旁支）不会被带进来。
+    captured = unique(find_positive_prompt(prompt, prompts_for_nodes))
+    if not captured:
+        # 兜底 1：本次工作流里没有上报记录时，按 conditioning 编码节点数取顺序捕获。
+        encoder_count = sum(1 for node in prompt.values()
+                            if isinstance(node, dict) and _is_conditioning_node(node))
+        captured = unique(take_final_prompts(encoder_count))
+    if not captured:
+        # 兜底 2：直接从正向链路上的编码节点输入读字面量文本。
+        # 覆盖原生 CLIPTextEncode / 第三方节点——只要文本是填在节点里的，
+        # 静态 prompt 就是终值；LLM 运行时改写的情况由上面的上报记录负责。
+        captured = unique(find_positive_prompt(prompt, lambda ids: [
+            text
+            for node_id in ids
+            for key in _PROMPT_TEXT_INPUT_KEYS
+            for text in [((prompt.get(str(node_id)) or {}).get("inputs") or {}).get(key)]
+            if isinstance(text, str) and text.strip()
+        ]))
+    if captured:
+        return "\n\n".join(captured)
+
+    chunks = []
+    seen = set()
+    for node_id in sorted(prompt.keys(), key=_prompt_node_order_key):
+        node = prompt[node_id]
+        if not isinstance(node, dict):
+            continue
+        title = str((node.get("_meta") or {}).get("title") or "")
+        if "提示词" not in title and "prompt" not in title.lower():
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        text = ""
+        for key in _PROMPT_TEXT_INPUT_KEYS:
+            value = inputs.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value.strip()
+                break
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        chunks.append(text)
+    return "\n\n".join(chunks)
+
+
+def _write_prompt_sidecar(output_path: str, prompt_text: str) -> str:
+    """在图像同目录写一份同扩展名换成 .txt 的 UTF-8 文本。"""
+    txt_path = os.path.splitext(output_path)[0] + ".txt"
+    with open(txt_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(prompt_text)
+    return txt_path
+
+
 _GG_METADATA_TAG = b"GGMETA1"
 
 
@@ -850,6 +952,9 @@ class GGSaveImage(SaveImage):
                 "文件名前缀": ("STRING", {"default": "%date:yyyy_MM_dd%/图像"}),
                 "格式": (["JPEG", "PNG", "WEBP", "自动"], {"default": "JPEG"}),
             },
+            "optional": {
+                "保存提示词": ("BOOLEAN", {"default": False, "tooltip": "开启后在每张图像同目录写一份同名 TXT，内容取自工作流中标题含「提示词」的文本节点。"}),
+            },
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
@@ -860,7 +965,7 @@ class GGSaveImage(SaveImage):
     CATEGORY = "GuliNodes/图像"
     OUTPUT_NODE = True
 
-    def save(self, 图像, 文件名前缀="%date:yyyy_MM_dd%/图像", 格式="自动", prompt=None, extra_pnginfo=None):
+    def save(self, 图像, 文件名前缀="%date:yyyy_MM_dd%/图像", 格式="自动", 保存提示词=False, prompt=None, extra_pnginfo=None):
         resolved_prefix = _resolve_output_prefix(文件名前缀) + self.prefix_append
         full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
             resolved_prefix,
@@ -872,6 +977,9 @@ class GGSaveImage(SaveImage):
         quality = max(1, min(_get_gg_int_hint(图像, _GG_COMPRESSION_QUALITY_ATTR, 95), 100))
         target_size_kb = max(0, _get_gg_int_hint(图像, _GG_TARGET_SIZE_ATTR, 0))
         requested_format = _normalize_gg_format(格式, default="AUTO", allow_auto=True)
+        prompt_text = _collect_workflow_prompt_text(prompt) if 保存提示词 else ""
+        if 保存提示词 and not prompt_text:
+            print("[GuliNodes] 未找到可保存的提示词：请把文本节点的标题改成包含「提示词」。")
         results = []
 
         for batch_number, image in enumerate(图像):
@@ -889,6 +997,8 @@ class GGSaveImage(SaveImage):
                 prompt,
                 extra_pnginfo,
             )
+            if 保存提示词:
+                _write_prompt_sidecar(output_path, prompt_text)
             results.append({
                 "filename": file,
                 "subfolder": subfolder,
@@ -1065,6 +1175,9 @@ class GGImageCompressSave(GGSaveImage):
                 "目标大小KB": ("INT", {"default": 0, "min": 0, "max": 1048576, "step": 16}),
                 "清除内存": ("BOOLEAN", {"default": True, "tooltip": "保存完成后卸载模型、清理设备缓存与 Python GC；VAE 由上游 Loader 管理。"}),
             },
+            "optional": {
+                "保存提示词": ("BOOLEAN", {"default": False, "tooltip": "开启后在每张图像同目录写一份同名 TXT，内容取自工作流中标题含「提示词」的文本节点。"}),
+            },
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
@@ -1084,6 +1197,7 @@ class GGImageCompressSave(GGSaveImage):
         质量=85,
         目标大小KB=0,
         清除内存=True,
+        保存提示词=False,
         prompt=None,
         extra_pnginfo=None,
     ):
@@ -1100,6 +1214,9 @@ class GGImageCompressSave(GGSaveImage):
         quality = max(1, min(int(质量), 100))
         target_size_kb = max(0, int(目标大小KB))
         requested_format = _normalize_gg_format(格式, default="AUTO", allow_auto=True)
+        prompt_text = _collect_workflow_prompt_text(prompt) if 保存提示词 else ""
+        if 保存提示词 and not prompt_text:
+            print("[GuliNodes] 未找到可保存的提示词：请把文本节点的标题改成包含「提示词」。")
         results = []
 
         for batch_number, image in enumerate(图像):
@@ -1124,6 +1241,8 @@ class GGImageCompressSave(GGSaveImage):
                 prompt=prompt,
                 extra_pnginfo=extra_pnginfo,
             )
+            if 保存提示词:
+                _write_prompt_sidecar(output_path, prompt_text)
             results.append({
                 "filename": file,
                 "subfolder": subfolder,

@@ -4,7 +4,7 @@ import comfy.model_management
 import latent_preview
 import torch
 
-from .aspect_ratio import ASPECT_PRESETS, LATENT_ASPECT_RATIOS, ORIENTATION_TYPES, SIDE_TYPES
+from .aspect_ratio import ASPECT_PRESETS, LATENT_ASPECT_RATIOS, ORIENTATION_TYPES, SIDE_TYPES, _empty_latent
 
 
 ZIMAGE_SAMPLERS = ["euler", "euler_a", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"]
@@ -80,8 +80,7 @@ def _创建空Latent(宽度: int, 高度: int, 批量大小: int) -> dict:
     latent_kwargs = {"device": comfy.model_management.intermediate_device()}
     if hasattr(comfy.model_management, "intermediate_dtype"):
         latent_kwargs["dtype"] = comfy.model_management.intermediate_dtype()
-    latent = torch.zeros([批量大小, 4, 高度 // 8, 宽度 // 8], **latent_kwargs)
-    return {"samples": latent}
+    return _empty_latent(批量大小, 宽度, 高度, **latent_kwargs)
 
 
 def _执行ZImage采样(
@@ -129,7 +128,8 @@ def _执行ZImage采样(
     except Exception as e:
         raise RuntimeError(f"Z-Image采样失败: {e}") from e
     out = latent.copy()
-    out.pop("downscale_ratio_spacial", None)
+    # 适配后记录模型的实际倍率，避免下游丢失尺寸信息或沿用入参的 8 倍标记。
+    out["downscale_ratio_spacial"] = 模型.get_model_object("latent_format").spacial_downscale_ratio
     out["samples"] = samples
     return out
 
