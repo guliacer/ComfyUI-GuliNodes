@@ -6,6 +6,7 @@ import { isUserResizingNode, watchNodeState } from "./gg-nodes2.js";
 import { CATEGORIES, DENSITIES, EXTENSIONS, DEFAULT_SIZE, MIN_SIZE, parseManifest, parseUI, columnsFor, visibleWindow, appendRecords, moveRecord, normalizeOrder, validateRange, metadataText, clone } from "./gg-media-state.js";
 import { element, button, openMediaDetail } from "./gg-media-detail.js";
 import { ensureMediaStyle } from "./gg-media-style.js";
+import { fileCategory, clipboardFile, clipboardTextSources, readClipboardSources, pasteSources, referenceFile } from "./gg-media-clipboard.js";
 
 const NODE_IDS = new Set([
     "GG_UniversalMediaLoader",
@@ -74,8 +75,8 @@ export class MediaLibrary {
         const heading = element("header", "gg-media-heading");
         const name = element("div", "gg-media-heading-name"), count = element("span", "gg-media-count");
         name.append(button("▾", () => { const ui = this.ui[category]; ui.collapsed = !ui.collapsed; this.uiChanged(category); }, "展开或折叠"), element("strong", "", CATEGORIES[category]), count);
-        const actions = element("div", "gg-media-heading-name");
-        actions.append(button("管理", () => { const section = this.sections.get(category); section.managing = !section.managing; this.renderCategory(category); }), button("＋", () => this.showImport(category), "添加" + CATEGORIES[category] + "素材"));
+        const actions = element("div", "gg-media-heading-actions");
+        actions.append(button("剪贴板", () => this.importClipboard(category), "从剪贴板导入（自动识别图像、视频、音频）"), button("管理", () => { const section = this.sections.get(category); section.managing = !section.managing; this.renderCategory(category); }), button("＋", () => this.showImport(category), "添加" + CATEGORIES[category] + "素材"));
         heading.append(name, actions);
         const tools = element("div", "gg-media-tools");
         const controls = [];
@@ -157,13 +158,13 @@ export class MediaLibrary {
         const image = element("img", "gg-media-thumb"); image.alt = record.name || CATEGORIES[category]; image.loading = "lazy"; image.decoding = "async"; image.src = this.url(record, category);
         const body = element("div", "gg-media-card-body"), name = element("div", "gg-media-name", record.name || record.path);
         name.title = record.name || record.path;
-        const meta = element("div", "gg-media-meta", metadataText(record, category)); meta.title = meta.textContent;
+        const meta = element("div", "gg-media-meta", metadataText(record, category) + (record.enabled === false ? " · 已停用" : " · 已启用")); meta.title = meta.textContent;
         const error = element("div", "gg-media-error", this.errors.get(record.id) || record.error || validateRange(record, category));
         image.onerror = () => { image.removeAttribute("src"); error.textContent = "预览不可用：请双击重新定位或替换文件。"; };
         body.append(name, meta, error);
         const controls = element("div", "gg-media-card-actions");
         if (section.managing) {
-            const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.checked = section.selected.has(record.id); checkbox.setAttribute("aria-label", "选择 " + (record.name || "素材"));
+            const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.checked = section.selected.has(record.id); checkbox.setAttribute("aria-label", "选择 " + (record.name || "素材")); checkbox.title = "仅选择批量管理对象，不影响素材启用状态";
             for (const type of ["click", "dblclick", "pointerdown"]) checkbox.addEventListener(type, event => event.stopPropagation());
             checkbox.addEventListener("change", () => { checkbox.checked ? section.selected.add(record.id) : section.selected.delete(record.id); this.renderCategory(category); });
             controls.append(checkbox);
@@ -221,61 +222,121 @@ export class MediaLibrary {
     }
 
     async importFiles(category, files, folder = false) {
-        if (this.busy) { this.status.textContent = "当前正在导入，请等待本次导入结束。"; return; }
-        this.busy = true; let added = 0, skipped = 0, failed = 0; const errors = [];
-        const options = this.ui[category], extensions = EXTENSIONS[category].split(",");
-        try {
-            for (const [index, file] of files.entries()) {
-                if (this.disposed) return;
-                this.status.textContent = "正在导入 " + (index + 1) + "/" + files.length + "：" + file.name;
-                if (!extensions.some(extension => file.name.toLowerCase().endsWith(extension)) || (folder && !options.recursive && file.webkitRelativePath.split("/").length > 2)) { skipped++; continue; }
-                try {
-                    const record = await this.uploadFile(file, category);
-                    if (this.disposed) return;
-                    const count = appendRecords(this.media, category, [record], options.reimport); added += count.added; skipped += count.skipped;
-                    if (count.added) this.changed(category);
-                } catch (error) { if (error.name === "AbortError") return; failed++; errors.push(file.name + "：" + error.message); }
-            }
-            this.status.textContent = "导入完成：成功 " + added + "，跳过 " + skipped + "，失败 " + failed + (errors.length ? "。" + errors.join("；") : "");
-            this.status.title = errors.join("\n");
-        } finally { this.busy = false; }
+        return this.importSources(category, files.map(file => ({ kind: "file", file })), folder);
     }
 
     async importPath(category, value) {
+        this.ui[category].folder = value;
+        return this.importSources(category, [{ kind: "path", value }]);
+    }
+
+    async importSources(category, sources, folder = false) {
         if (this.busy) { this.status.textContent = "当前正在导入，请等待本次导入结束。"; return; }
-        this.busy = true; let offset = 0, added = 0, skipped = 0, failed = 0; const errors = [];
-        const options = this.ui[category]; options.folder = value;
+        this.busy = true;
+        const totals = { added: 0, skipped: 0, failed: 0 }, errors = [], byCategory = {};
+        const append = records => {
+            for (const record of records) {
+                const target = ({ IMAGE: "images", VIDEO: "videos", AUDIO: "audios" })[record.type];
+                if (!target) { totals.failed++; errors.push("服务器返回了无法识别的素材类型。"); continue; }
+                const count = appendRecords(this.media, target, [record], this.ui[target].reimport);
+                totals.added += count.added; totals.skipped += count.skipped;
+                byCategory[target] = (byCategory[target] || 0) + count.added;
+                if (count.added) this.changed(target);
+            }
+        };
         try {
-            do {
-                const data = await this.request("scan", { category, path: value, recursive: options.recursive, offset });
+            for (const [index, source] of sources.entries()) {
                 if (this.disposed) return;
-                const count = appendRecords(this.media, category, data.records, options.reimport);
-                added += count.added; skipped += count.skipped + data.skipped; failed += data.errors.length; errors.push(...data.errors.map(e => e.name + "：" + e.error));
-                this.changed(category); this.status.textContent = "正在扫描：成功 " + added + "，跳过 " + skipped + "，失败 " + failed;
-                offset = data.next_offset;
-            } while (offset != null);
-            this.status.textContent = "扫描完成：成功 " + added + "，跳过 " + skipped + "，失败 " + failed + (errors.length ? "。" + errors.join("；") : "");
+                const label = source.file?.name || (source.value?.startsWith("data:") ? "内嵌媒体" : source.value) || "剪贴板素材";
+                this.status.textContent = "正在导入 " + (index + 1) + "/" + sources.length + "：" + label;
+                try {
+                    if (source.kind === "path") {
+                        let offset = 0;
+                        do {
+                            const data = await this.request("scan", { category: "auto", path: source.value, recursive: this.ui[category].recursive, offset });
+                            if (this.disposed) return;
+                            append(data.records); totals.skipped += data.skipped; totals.failed += data.errors.length;
+                            errors.push(...data.errors.map(e => e.name + "：" + e.error)); offset = data.next_offset;
+                        } while (offset != null);
+                    } else {
+                        const file = source.kind === "url" ? await referenceFile(source.value, this.abort.signal) : clipboardFile(source.file);
+                        const target = fileCategory(file.name, file.type);
+                        if (!target || (folder && !this.ui[category].recursive && (source.file.webkitRelativePath || "").split("/").length > 2)) { totals.skipped++; continue; }
+                        const record = await this.uploadFile(file, target);
+                        if (this.disposed) return;
+                        append([record]);
+                    }
+                } catch (error) {
+                    if (error.name === "AbortError") return;
+                    totals.failed++; errors.push(label + "：" + error.message);
+                }
+            }
+            const summary = Object.entries(byCategory).filter(([, count]) => count).map(([key, count]) => CATEGORIES[key] + " " + count).join("、");
+            this.status.textContent = "导入完成：成功 " + totals.added + (summary ? "（" + summary + "，默认启用）" : "") + "，跳过 " + totals.skipped + "，失败 " + totals.failed + (errors.length ? "。" + errors.join("；") : "");
+            if (!totals.added && totals.skipped && !totals.failed) this.status.textContent += "。重复素材默认跳过；支持的格式请查看添加素材窗口。";
             this.status.title = errors.join("\n");
-        } catch (error) { if (error.name !== "AbortError") this.status.textContent = error.message; }
-        finally { this.busy = false; }
+            return totals;
+        } finally { this.busy = false; }
+    }
+
+    async importClipboard(category) {
+        if (this.busy || this.readingClipboard) { this.status.textContent = "当前正在读取或导入，请稍候。"; return; }
+        this.readingClipboard = true;
+        try {
+            const sources = await readClipboardSources();
+            if (this.disposed) return;
+            if (sources.length) await this.importSources(category, sources);
+            else this.showClipboard(category, "剪贴板为空或浏览器未提供媒体内容，请在下方按 Ctrl+V 粘贴文件、图片或路径。");
+        } catch (error) {
+            if (!this.disposed && error.name !== "AbortError") this.showClipboard(category, "直接读取未完成：请允许浏览器剪贴板权限，或在下方按 Ctrl+V（macOS 为 Command+V）粘贴。");
+        } finally { this.readingClipboard = false; }
+    }
+
+    showClipboard(category, message) {
+        this.importDialog?.close();
+        const dialog = element("dialog", "gg-surface gg-media-dialog"); applySurface(dialog);
+        const header = element("header", "gg-media-detail-heading");
+        header.append(element("strong", "", "从剪贴板导入 · 自动分类"), button("关闭", () => dialog.close()));
+        const body = element("div", "gg-media-detail-body gg-media-import-options");
+        const hint = element("p", "gg-media-muted", message);
+        const input = element("textarea", "gg-media-input gg-media-paste-input"); input.rows = 5;
+        input.placeholder = "点击这里后粘贴：图片、媒体文件、每行一个路径、file://、媒体直链或 data URL";
+        input.setAttribute("aria-label", "剪贴板粘贴区");
+        const error = element("p", "gg-media-error"); error.setAttribute("role", "status");
+        const run = sources => {
+            if (this.busy) { error.textContent = "当前正在导入，请等待结束后重试。"; return; }
+            if (!sources.length) { error.textContent = "未识别到媒体文件或路径，请复制图片、图像/视频/音频文件，或填写每行一个的完整文件路径。"; return; }
+            dialog.close(); this.importSources(category, sources);
+        };
+        input.addEventListener("paste", event => {
+            // 只在专用粘贴区接管，避免 ComfyUI 把图片或工作流 JSON 另建节点。
+            event.stopPropagation();
+            const sources = pasteSources(event.clipboardData);
+            if (sources.length) { event.preventDefault(); run(sources); }
+        });
+        for (const type of ["keydown", "pointerdown", "mousedown", "click", "paste"]) dialog.addEventListener(type, event => event.stopPropagation());
+        body.append(hint, input, element("p", "gg-media-muted", "导入后按格式分入图像、视频、音频并默认启用；服务器路径沿用已授权目录，远端浏览器的本机文件请复制文件后粘贴或使用上传。"), button("导入文本内容", () => run(clipboardTextSources(input.value))), error);
+        dialog.append(header, body); document.body.append(dialog);
+        dialog.addEventListener("close", () => { dialog.remove(); if (this.importDialog === dialog) this.importDialog = null; });
+        this.importDialog = dialog; dialog.showModal(); input.focus();
     }
 
     showImport(category) {
         this.importDialog?.close();
         const dialog = element("dialog", "gg-surface gg-media-dialog"); applySurface(dialog);
-        const header = element("header", "gg-media-detail-heading"); header.append(element("strong", "", "添加" + CATEGORIES[category] + "素材"), button("关闭", () => dialog.close()));
+        const header = element("header", "gg-media-detail-heading"); header.append(element("strong", "", "添加素材 · 自动分类"), button("关闭", () => dialog.close()));
         const body = element("div", "gg-media-detail-body gg-media-import-options"), options = this.ui[category];
         for (const [key, text] of [["recursive", "递归扫描子文件夹（默认关闭）"], ["reimport", "允许重新导入重复文件（默认跳过）"]]) {
             const label = element("label", "", text), input = element("input"); input.type = "checkbox"; input.checked = options[key]; input.addEventListener("change", () => { options[key] = input.checked; this.uiChanged(category); }); label.prepend(input); body.append(label);
         }
         const actions = element("div", "gg-media-import-actions");
         for (const folder of [false, true]) {
-            const input = element("input"); input.type = "file"; input.multiple = true; input.accept = EXTENSIONS[category]; input.hidden = true;
+            const input = element("input"); input.type = "file"; input.multiple = true; input.accept = Object.values(EXTENSIONS).join(","); input.hidden = true;
             if (folder) { input.webkitdirectory = true; input.setAttribute("webkitdirectory", ""); }
             input.addEventListener("change", () => { const files = Array.from(input.files || []); dialog.close(); this.importFiles(category, files, folder); });
             actions.append(button(folder ? "上传本地文件夹" : "选择文件（可多选）", () => input.click()), input);
         }
-        body.append(actions, element("p", "gg-media-muted", "上传会复制到 ComfyUI input 素材区。浏览器不会向服务器泄露原始绝对路径。"));
+        body.append(actions, button("从剪贴板导入", () => { dialog.close(); this.importClipboard(category); }), element("p", "gg-media-muted", "支持混合导入图像、视频、音频，自动分类并默认启用。格式：" + Object.values(EXTENSIONS).join(", ") + "。上传会复制到 ComfyUI input 素材区。"));
         const pathInput = element("input", "gg-media-input"); pathInput.type = "text"; pathInput.value = options.folder; pathInput.placeholder = "服务器 input 内的文件夹或已授权绝对路径"; pathInput.setAttribute("aria-label", "素材文件夹路径");
         const error = element("p", "gg-media-error");
         const pathActions = element("div", "gg-media-import-actions");
@@ -307,9 +368,19 @@ app.registerExtension({
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!NODE_IDS.has(nodeData.name) || nodeType.prototype._ggMediaProtoPatched) return;
         nodeType.prototype._ggMediaProtoPatched = true;
+        const syncOutput = node => {
+            const slot = node.outputs?.[0];
+            if (slot) { slot.type = nodeData.output[0]; slot.name = "素材"; slot.label = "素材"; }
+        };
+        const connectOutput = nodeType.prototype.onConnectOutput;
+        nodeType.prototype.onConnectOutput = function (slot, type, ...args) {
+            if (slot === 0 && typeof type === "string" && type !== "*" && type !== "COMFY_MATCHTYPE_V3" && !type.split(",").some(kind => ["IMAGE", "VIDEO", "AUDIO", "GG_MEDIA"].includes(kind))) return false;
+            return connectOutput?.call(this, slot, type, ...args) !== false;
+        };
         const created = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
             const result = created?.apply(this, args);
+            syncOutput(this);
             if (this._ggMediaLibrary || typeof this.addDOMWidget !== "function") return result;
             const config = this.widgets?.find(widget => widget.name === "素材配置");
             if (!config) return result;
@@ -340,6 +411,7 @@ app.registerExtension({
             const result = configure?.call(this, info, ...args);
             // 仅迁移旧默认标题，保留用户自定义标题与稳定节点 ID。
             if (this.title === "GG 全能素材库") this.title = "GG 素材加载";
+            syncOutput(this);
             this._ggMediaLibrary?.configure(info);
             if (saved) {
                 const restore = () => { if (!this._ggMediaLibrary?.disposed && !isUserResizingNode(this)) this.setSize([Math.max(MIN_SIZE[0], saved[0]), Math.max(MIN_SIZE[1], saved[1])]); };

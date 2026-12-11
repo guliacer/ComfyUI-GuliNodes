@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "comfyui-gulinodes"
 version = "1.5.1"
-description = "GuliNodes - 工具栏 + 图像处理 + 潜空间尺寸 + 模型/LoRA + 工作流 + 文本 + 采样 + 视频"
+description = "GuliNodes - 工具栏 + 素材加载 + 图像处理 + 潜空间尺寸 + 模型/LoRA + 工作流 + 文本 + 采样 + 视频"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -53,4 +53,4 @@ name = "ComfyUI-GuliNodes"
 node_count = 60
 python_package = "guli_nodes"
 web_directory = "web"
-summary = "Custom nodes for image tools, image super-resolution, video compression, shared image/video/audio media loader entries, text processing, LoRA helpers, workflow helpers, Z-Image sampling, node header parameter visibility controls, an optional GuliNodes category pin in the add-node dialog, and opt-in nested subgraph image/video generation previews."
+summary = "Custom nodes for image tools, image super-resolution, video compression, shared image/video/audio media loader entries, text processing, LoRA helpers, workflow helpers, Z-Image sampling, portrait-default Latent dimensions, reversible node pin controls, node header parameter visibility controls preserving media previews, an optional GuliNodes category pin in the add-node dialog, the GuliNodes settings entry first in the Other section, opt-in native live image/video sampler previews with per-run defaults, nested subgraph display, and last-frame retention after interruption, and SuYan transfer of runtime positive prompts with the initial sampler's CLIP model type."

@@ -1,103 +1,169 @@
-"""按官方做法从工作图追踪正向提示词。
-
-ComfyUI 的 PROMPT hidden 输入（execution.py）把完整工作图交给保存节点，
-节点输入里的连线是 ["上游节点ID", 输出槽]；正向/负向由采样器的
-positive / negative 槽位区分，与节点名字、标题无关。
-
-本模块只做一件事：从带 positive/conditioning 输入的节点（采样器、引导器等）
-沿连线反向走，遇到产出 CONDITIONING 的节点就取回它记录的运行时终值。
-不 hook 执行器，不改变 ComfyUI 任何行为。
-"""
+"""沿保存节点的正向链追踪到编码器边界，不把中间文本冒充实际编码值。"""
 
 import re
 
-# ComfyUI 子图里节点 ID 形如 "160:154"（外层节点:内层节点），多层还会继续跟冒号。
-# 只认纯数字会把整条正向链断在入口，导致保存提示词写出空文件。
 _LINK = re.compile(r"^\d+(?::\d+)*$")
-# 采样器/引导器上代表「正向」的输入名（官方字段是 positive）
-_POSITIVE_INPUTS = ("positive", "正向", "正向提示词", "conditioning", "conditions")
-
-# 条件选择节点成对的分支键（easy ifElse 等），以及判定走哪一支的布尔开关键。
-_BRANCH_PAIRS = (
-    ("on_true", "on_false"),
-    ("if_true", "if_false"),
-    ("branch_true", "branch_false"),
-    ("onTrue", "onFalse"),
-)
+_POSITIVE_INPUTS = ("positive", "positive_prompt", "prompt_positive", "正向", "正向提示词", "正面提示词", "conditioning", "conditions", "guider", "guide")
+_TEXT_INPUTS = ("正向提示词", "正向", "text", "prompt", "文本", "提示词", "text_g", "text_l", "t5xxl")
+_BRANCH_PAIRS = (("on_true", "on_false"), ("if_true", "if_false"), ("branch_true", "branch_false"), ("onTrue", "onFalse"))
 _FLAG_KEYS = ("boolean", "condition", "switch", "条件", "开关")
 
 
-def _selected_branch(inputs):
-    """条件节点只沿实际选中的分支往回追踪。
+def _is_link(value):
+    return (isinstance(value, (list, tuple)) and len(value) == 2
+            and isinstance(value[1], int) and bool(_LINK.fullmatch(str(value[0]))))
 
-    静态图里 on_true / on_false 两条都连着，布尔值是字面量。不区分就会把
-    未走到的那条分支文本也抓进来，写出的 TXT 与真正采样的提示词不符。
-    开关不是字面量时返回 None（两条都走，保守处理）。
-    """
+
+def _selected_branch(inputs, class_type="", resolve=None):
+    """None 表示普通节点，空串表示已识别选择器但当前分支未知。"""
+    if class_type == "GGSwitchBranch":
+        names = [name for name in inputs if re.fullmatch(r"(?:autogrow\.)?输入\d+", str(name))]
+        selected = inputs.get("生效输入")
+        if resolve is not None and _is_link(selected):
+            selected = resolve(selected)
+        if not names or not isinstance(selected, str):
+            return ""
+        if not selected:
+            return min(names, key=lambda name: int(re.search(r"\d+$", name).group()))
+        for name in names:
+            if name == selected or name == "autogrow." + selected:
+                return name
+        return ""
     for true_key, false_key in _BRANCH_PAIRS:
         if true_key not in inputs and false_key not in inputs:
             continue
         for flag_key in _FLAG_KEYS:
             flag = inputs.get(flag_key)
+            if resolve is not None and _is_link(flag):
+                flag = resolve(flag)
             if isinstance(flag, bool):
                 return true_key if flag else false_key
-        return None
+        # 未知布尔连线不能假选，也不能把未执行的两支合并成提示词。
+        return ""
     return None
 
 
-def find_positive_prompt(prompt, captured_lookup):
-    """从采样器正向输入反向追踪，返回正向编码节点的终值列表。
+def _is_encoder(node):
+    class_type = str(node.get("class_type") or "")
+    inputs = node.get("inputs") or {}
+    if class_type.startswith("CLIPTextEncode") or class_type == "GGPromptOptimizer":
+        return True
+    if not any(key in inputs for key in _TEXT_INPUTS):
+        return False
+    try:
+        import nodes
+        types = getattr(nodes.NODE_CLASS_MAPPINGS.get(class_type), "RETURN_TYPES", ())
+        return any(str(value).upper().endswith("CONDITIONING") for value in types)
+    except ImportError:
+        return False
 
-    prompt：官方 PROMPT hidden 输入给出的工作图
-        {"节点ID": {"class_type": ..., "inputs": {输入名: 值或 ["节点ID", 槽]}}}
-    captured_lookup：给定节点 ID 列表，返回其运行时记录的文本列表
-    """
+
+def find_positive_prompt(prompt, captured_lookup, target_node_id=None, runtime_lookup=None):
+    """只在编码器消费边界读取文本；runtime_lookup 返回 (已知, 实际输出值)。"""
     if not isinstance(prompt, dict):
         return []
     results = []
     visited = set()
 
+    def runtime(value, consumer_id):
+        if runtime_lookup is not None:
+            known, actual = runtime_lookup(value, consumer_id)
+            if known:
+                return True, actual
+        return False, None
+
+    def scalar(value, consumer_id, depth=0):
+        if not _is_link(value):
+            return value
+        if depth > 24:
+            return None
+        known, actual = runtime(value, consumer_id)
+        if known:
+            return actual
+        source = prompt.get(str(value[0])) or {}
+        # 原生常量布尔值有明确语义；未知计算节点不能按输入值猜测输出。
+        if source.get("class_type") == "PrimitiveBoolean" and value[1] == 0:
+            flag = (source.get("inputs") or {}).get("value")
+            return flag if isinstance(flag, bool) else None
+        return None
+
+    def text_value(value, consumer_id, depth=0):
+        if isinstance(value, str):
+            return value
+        if not _is_link(value) or depth > 24:
+            return None
+        known, actual = runtime(value, consumer_id)
+        if known:
+            return actual if isinstance(actual, str) else None
+        key = str(value[0])
+        source = prompt.get(key)
+        if not isinstance(source, dict):
+            return None
+        inputs = source.get("inputs") or {}
+        selected = _selected_branch(inputs, source.get("class_type"), lambda flag: scalar(flag, key))
+        if selected is not None:
+            return text_value(inputs.get(selected), key, depth + 1) if selected else None
+        # 直接接到编码器的已捕获 STRING 输出是消费值；不能继续穿过未知改写。
+        if value[1] == 0:
+            texts = captured_lookup([key])
+            if texts:
+                return texts[0]
+        if source.get("class_type") in ("PrimitiveString", "PrimitiveStringMultiline") and value[1] == 0:
+            literal = inputs.get("value")
+            return literal if isinstance(literal, str) else None
+        if source.get("class_type") == "Reroute":
+            links = [item for item in inputs.values() if _is_link(item)]
+            if len(links) == 1:
+                return text_value(links[0], key, depth + 1)
+        return None
+
     def walk(node_id, depth=0):
-        node = prompt.get(str(node_id))
-        if not isinstance(node, dict) or depth > 24:
-            return
         key = str(node_id)
-        if key in visited:
+        node = prompt.get(key)
+        if not isinstance(node, dict) or depth > 24 or key in visited:
             return
         visited.add(key)
-
-        texts = captured_lookup([key])
-        if texts:
-            results.extend(texts)
-            return
-
         inputs = node.get("inputs") or {}
-        selected = _selected_branch(inputs)
+        selected = _selected_branch(inputs, node.get("class_type"), lambda flag: scalar(flag, key))
+        if selected is not None:
+            value = inputs.get(selected)
+            if selected and _is_link(value):
+                walk(value[0], depth + 1)
+            return
+        if _is_encoder(node):
+            texts = captured_lookup([key])
+            if texts:
+                results.extend(texts)
+                return
+            for name in _TEXT_INPUTS:
+                if name in inputs:
+                    text = text_value(inputs[name], key)
+                    if text is not None:
+                        results.append(text)
+            return
+        positive_keys = {name for name in inputs if str(name).lower() in _POSITIVE_INPUTS}
         for name, value in inputs.items():
             low = str(name).lower()
-            if "negative" in low or "负向" in low:
+            if "negative" in low or "负" in low or low in ("clip", "vae", "model", "unet"):
                 continue
-            if selected is not None and name != selected:
+            if positive_keys and name not in positive_keys:
                 continue
-            if isinstance(value, (list, tuple)) and len(value) >= 2 and _LINK.match(str(value[0])):
-                walk(str(value[0]), depth + 1)
+            if _is_link(value):
+                walk(value[0], depth + 1)
+
+    if target_node_id is not None:
+        walk(target_node_id)
+        return results
 
     def order_key(item):
         raw = str(item[0])
-        # 子图 ID 形如 "160:154"，按首段数字排序，保证和普通节点混排时顺序稳定。
         head = raw.split(":", 1)[0]
         return (0, int(head), raw) if head.isdigit() else (1, 0, raw)
 
     for node_id, node in sorted(prompt.items(), key=order_key):
         if not isinstance(node, dict):
             continue
-        inputs = node.get("inputs") or {}
-        is_entry = any(
-            str(name).lower() in _POSITIVE_INPUTS
-            and isinstance(value, (list, tuple)) and len(value) >= 2
-            and _LINK.match(str(value[0]))
-            for name, value in inputs.items()
-        )
-        if is_entry:
-            walk(str(node_id))
+        if any(str(name).lower() in _POSITIVE_INPUTS and _is_link(value)
+               for name, value in (node.get("inputs") or {}).items()):
+            walk(node_id)
     return results

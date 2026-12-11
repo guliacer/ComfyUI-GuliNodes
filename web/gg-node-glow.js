@@ -65,6 +65,11 @@ const EFFECT_LABELS = {
   cosmicDust: "宇宙尘埃",
   heart: "爱心",
 };
+// 显示短名以便设置页同排放下；完整名称保留在悬停提示中。
+const EFFECT_COMPACT_LABELS = {
+  cosmicDust: "宇宙",
+  heartbeat: "心跳",
+};
 const EFFECT_KEYWORDS = {
   stardust: ["text", "clip", "prompt", "encode", "文本", "提示词"],
   rainbow: ["image", "图像", "preview", "compare", "对比"],
@@ -1462,7 +1467,8 @@ function createGlowSettingsPanel() {
       if (config().mode !== MODE_CUSTOM) void writeSetting(SETTINGS.mode, MODE_CUSTOM);
       syncGlowSettingsPanel();
     });
-    label.append(input, document.createTextNode(EFFECT_LABELS[effect]));
+    label.title = EFFECT_LABELS[effect];
+    label.append(input, document.createTextNode(EFFECT_COMPACT_LABELS[effect] ?? EFFECT_LABELS[effect]));
     effectsHost.appendChild(label);
   });
   panel.addEventListener("click", (event) => event.stopPropagation());
@@ -1783,7 +1789,7 @@ function createEffectPoolSettingRow() {
   labelCell.style.paddingTop = "12px";
   const valueCell = document.createElement("td");
   const description = document.createElement("div");
-  description.textContent = "选择节点外部光效可使用的效果，至少保留一种。";
+  description.textContent = "可多选，至少选一项。";
   description.style.cssText = "font-size:11px;color:var(--descrip-text,#888);margin-bottom:7px;line-height:1.4;";
   const pool = document.createElement("div");
   pool.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;max-width:430px;";
@@ -1793,9 +1799,10 @@ function createEffectPoolSettingRow() {
   };
   for (const effect of EFFECTS) {
     const label = document.createElement("label");
-    label.style.cssText = "display:inline-flex;align-items:center;gap:4px;padding:4px 7px;border:1px solid var(--border-color,#555);border-radius:5px;cursor:pointer;font-size:12px;";
+    label.style.cssText = "display:inline-flex;align-items:center;gap:4px;padding:4px;border:1px solid var(--border-color,#555);border-radius:5px;cursor:pointer;font-size:12px;";
     const input = document.createElement("input");
     input.type = "checkbox";
+    input.style.margin = "0";
     input.value = effect;
     input.addEventListener("change", () => {
       const selected = normalizePool(readSetting(SETTINGS.effectPool, DEFAULT_EFFECT_POOL));
@@ -1808,7 +1815,8 @@ function createEffectPoolSettingRow() {
       void writeSetting(SETTINGS.effectPool, next).then(refresh);
       if (config().mode !== MODE_CUSTOM) void writeSetting(SETTINGS.mode, MODE_CUSTOM);
     });
-    label.append(input, document.createTextNode(EFFECT_LABELS[effect]));
+    label.title = EFFECT_LABELS[effect];
+    label.append(input, document.createTextNode(EFFECT_COMPACT_LABELS[effect] ?? EFFECT_LABELS[effect]));
     pool.append(label);
   }
   refresh();

@@ -2,12 +2,13 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { applySurface, ensureGGDesign } from "./gg-ui-design.js";
 import { measurePanelHeight, nextWidgetHeight, lockPanelChildren } from "./gg-panel-fit.js";
-import { executionPath, visitExecutionNodes, outputMedia, outputSignature, retainMedia, releaseMedia } from "./gg-subgraph-preview-state.js";
+import { executionPath, visitExecutionNodes, outputMedia, previewMedia, outputSignature, retainMedia, releaseMedia, previewRequestOptions } from "./gg-subgraph-preview-state.js";
 
 // 功能形态参考 MK Theme 的子图采样预览；独立实现事件路由与双画布媒体控件。
 // 不冒充普通节点、不访问 Vue/Pinia 私有 store、不改原生 previewExposures。
 const SETTING = "GuliNodes.SubgraphPreview.Enabled";
 const WIDGET = "gg_subgraph_media_preview";
+let panelSerial = 0;
 const panels = new Map();
 const jobs = new Map();
 let enabled = false;
@@ -15,6 +16,7 @@ let interval = null;
 let refreshTimer = null;
 let scope = null;
 let lastExecution = null;
+let terminalStatus = null;
 let blobs = new WeakSet();
 let latestOutputs = new Map();
 let expanded = null;
@@ -132,7 +134,9 @@ function createPanel(node) {
     stage.style.flex = "1 0 180px";
     stage.style.minHeight = "180px";
     // 使用原生 DOM 控件，经典画布与 Nodes 2.0 走同一份内容；不参与工作流参数序列化。
-    const widget = node.addDOMWidget(WIDGET, WIDGET, host, {
+    // Vue 按控件名保留渲染实例；重开时使用新名字，避免沿用已卸载的 DOM。
+    // 控件不序列化，类型保持稳定，不影响节点参数或工作流。
+    const widget = node.addDOMWidget(WIDGET + "_" + ++panelSerial, WIDGET, host, {
         serialize: false, hideOnZoom: false, getValue: () => "", setValue: () => {},
         getMinHeight: () => nextWidgetHeight(panel, measurePanelHeight(host) || 256),
         getMaxHeight: () => Infinity,
@@ -244,6 +248,7 @@ function clearPanels() {
     latestOutputs = new Map();
     blobs = new WeakSet();
     lastExecution = null;
+    terminalStatus = null;
 }
 function syncScope() {
     const next = currentScope();
@@ -298,6 +303,7 @@ function receivedPreview(event) {
 function startRun(event) {
     if (!accepts(event.detail, true)) return;
     lastExecution = null;
+    terminalStatus = null;
     for (const panel of panels.values()) panel.status.textContent = "等待生成预览";
 }
 function executing(event) {
@@ -309,6 +315,9 @@ function executing(event) {
 }
 function finishRun(event, status) {
     if (!accepts(event.detail)) return;
+    // 后端在中断 / 失败后仍会发送 executing(null)，不能把终态改成已完成。
+    if (terminalStatus && status === "已完成") return;
+    terminalStatus = status;
     for (const panel of panels.values()) if (panel.status.textContent !== "生成完成") panel.status.textContent = status;
     lastExecution = null;
 }
@@ -318,20 +327,25 @@ function hydrate() {
     syncScope();
     const nodes = [], locatorUses = new Map();
     visitExecutionNodes(rootGraph(), (node, id, ancestors) => {
-        if (!ancestors.length) return;
+        if (!ancestors.length && !node.subgraph) return;
         const locator = node.graph === rootGraph() ? String(node.id) : node.graph.id + ":" + node.id;
         nodes.push({ node, id, ancestors, locator });
         locatorUses.set(locator, (locatorUses.get(locator) || 0) + 1);
     });
     for (const { node, id, ancestors, locator } of nodes) {
-        // 共享子图定义的 locator 缓存没有实例路径；不能把最后一份结果投给所有实例。
-        // 实时事件总按完整 executionId 路由；历史数据只恢复可唯一定位的结果。
-        const output = app.nodeOutputs?.[id] ?? (locatorUses.get(locator) === 1 ? app.nodeOutputs?.[locator] : null);
-        if (!output) continue;
-        const signature = outputSignature(output);
+        // 同一定义的 locator 缓存没有实例路径；只读取完整路径或可唯一定位的缓存。
+        const cached = cache => cache?.[id] ?? (locatorUses.get(locator) === 1 ? cache?.[locator] : null);
+        const output = cached(app.nodeOutputs);
+        let items = outputMedia(output, url => api.apiURL(url));
+        const hasOutput = items.length > 0;
+        if (!hasOutput) items = previewMedia(cached(app.nodePreviewImages));
+        if (!items.length) continue;
+        const signature = hasOutput ? outputSignature(output) : "preview:" + JSON.stringify(items.map(item => item.url));
         if (latestOutputs.get(id) === signature) continue;
-        const items = outputMedia(output, url => api.apiURL(url));
-        if (items.length) { latestOutputs.set(id, signature); display(ancestors, node, items, "已有结果", id); }
+        latestOutputs.set(id, signature);
+        // 原生缓存也可能只挂在子图本身；该层及其祖先都能直接显示。
+        const hosts = node.subgraph ? [...ancestors, node] : ancestors;
+        display(hosts, node, items, hasOutput ? "已有结果" : "已有采样预览", id);
     }
 }
 function scheduleHydrate() {
@@ -359,6 +373,33 @@ const listeners = {
     execution_error: event => finishRun(event, "执行失败，保留最后预览"),
     execution_interrupted: event => finishRun(event, "已中断，保留最后预览"),
 };
+
+// 在公开排队入口补齐上游预览；根画布的 K 采样器仍由官方控件绘制，
+// 外层子图只复用同一份后端帧，不另建采样、解码或模型缓存。
+function installPreviewRequest() {
+    const marker = Symbol.for("ComfyUI.GGNodes.SubgraphPreview.queuePrompt");
+    const target = Object.hasOwn(api, "queuePrompt") ? api : Object.getPrototypeOf(api);
+    const original = target?.queuePrompt;
+    if (typeof original !== "function" || original[marker]) return;
+    function queueWithPreview(...args) {
+        if (enabled) {
+            try {
+                const options = previewRequestOptions(args[2]);
+                if (options !== args[2]) args[2] = options;
+            } catch (error) {
+                console.warn("[GuliNodes] 自动启用采样预览失败，沿用 ComfyUI 原生预览设置。", error);
+            }
+        }
+        // 不捕获或重试排队错误，避免网络失败时重复提交工作流。
+        return original.apply(this, args);
+    }
+    Object.defineProperty(queueWithPreview, marker, { value: true });
+    try { target.queuePrompt = queueWithPreview; }
+    catch (error) {
+        console.warn("[GuliNodes] 采样预览适配未能安装，请在 ComfyUI 的实时预览方式中选择自动。", error);
+    }
+}
+
 function setEnabled(value) {
     const next = value === true;
     if (next === enabled) return;
@@ -368,6 +409,8 @@ function setEnabled(value) {
     }
     if (enabled) {
         scope = currentScope();
+        // 中途开启时，旧式无元数据预览仍需知道当前执行路径。
+        lastExecution = app.runningNodeId ?? null;
         interval = setInterval(tick, 350);
         scheduleHydrate();
     } else {
@@ -381,10 +424,10 @@ app.registerExtension({
     settings: [{
         id: SETTING, category: ["GuliNodes", "子图预览"], name: "图像与视频生成预览",
         type: "boolean", defaultValue: false,
-        tooltip: "默认关闭；开启后在外层子图显示内部采样预览与生成的图像、视频，支持嵌套子图和两种画布；视频结果生成后可播放，关闭立即移除本功能的预览。",
+        tooltip: "默认关闭；开启后，默认预览方式的本次运行自动启用原生采样预览，K 采样器和各层外部子图可直接显示画面；保留明确选择的预览方式（包括关闭），支持图像、视频和两种画布。关闭移除子图预览，后续运行沿用原生设置。",
         onChange: setEnabled,
     }],
-    setup() { setEnabled(app.ui.settings.getSettingValue(SETTING, false)); },
+    setup() { installPreviewRequest(); setEnabled(app.ui.settings.getSettingValue(SETTING, false)); },
     beforeConfigureGraph() { if (enabled) clearPanels(); },
     afterConfigureGraph: scheduleHydrate,
     onNodeOutputsUpdated: scheduleHydrate,

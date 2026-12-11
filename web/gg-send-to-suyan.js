@@ -1,5 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { executionPath, visitExecutionNodes } from "./gg-subgraph-preview-state.js";
 
 /**
  * GG 发送到素言：画布顶部按钮。
@@ -138,9 +139,6 @@ const CONDITIONING_INPUT_NAMES = new Set([
 const IMAGE_INPUT_NAME_PATTERN = /image|images|图像|图片|pixel|pixels|latent|samples|采样结果|输入图|source|destination|input|输入|任何/i;
 const IMAGE_INPUT_NAMES = new Set(["a", "b"]);
 const NON_IMAGE_INPUT_NAME_PATTERN = /model|clip|vae|conditioning|positive|negative|prompt|text|string|guide|guider|sampler|sigma|noise|mask|control|style|cfg|seed|steps|width|height|scale|strength|lora|模型|条件|提示词|文本|字符串|负|正/i;
-// 运行记录确认 CLIPTextEncode#96 的 widget 是残留英文提示词。只屏蔽该节点
-// 作为提示词文本来源，仍继续沿它的 text 连线追踪到实际的正面文本节点。
-const PROMPT_BLACKLIST_NODE_KEYS = new Set(["CLIPTextEncode#96"]);
 const MAX_TRACKED_EXECUTION_SNAPSHOTS = 128;
 const executionSnapshots = new Map();
 const executionHistoryPromises = new Map();
@@ -319,11 +317,6 @@ function isTextLikeNode(node) {
     return /clip|text|encode|prompt|wildcard|style|conditioning|concat|switch|文本|提示词/i.test(name);
 }
 
-function isPromptBlacklistedNode(node, nodeId = node?.id) {
-    const key = `${getNodeName(node)}#${String(nodeId ?? "")}`;
-    return PROMPT_BLACKLIST_NODE_KEYS.has(key);
-}
-
 function getWidgetText(node, preferredNames = []) {
     const widgets = node?.widgets ?? [];
     const names = [...preferredNames, "text", "文本", "positive", "prompt", "prompt_text", "string", "content"];
@@ -351,6 +344,7 @@ function getGraphLink(graph, linkId) {
     if (!graph || linkId === undefined || linkId === null) return null;
     return graph.links?.get?.(linkId) ??
         graph.links?.get?.(Number(linkId)) ??
+        graph.links?.[linkId] ??
         graph.links?.find?.((item) => String(item?.id ?? item?.[0]) === String(linkId)) ?? null;
 }
 
@@ -416,7 +410,7 @@ function getSnapshotNodeMeta(snapshot, nodeId) {
 
 function buildGraphTopology(graph) {
     const topology = {};
-    for (const node of graph?._nodes ?? []) {
+    visitExecutionNodes(graph, (node, executionId) => {
         const inputs = {};
         for (const input of node.inputs ?? []) {
             if (!input?.name) continue;
@@ -431,14 +425,14 @@ function buildGraphTopology(graph) {
             type: output?.type ?? "",
             links: Array.isArray(output?.links) ? [...output.links] : [],
         }));
-        topology[String(node.id)] = {
+        topology[executionId] = {
             class_type: getNodeName(node),
             title: node.title ?? "",
             order: Number.isFinite(node.order) ? node.order : null,
             inputs,
             outputs,
         };
-    }
+    });
     return topology;
 }
 
@@ -487,6 +481,13 @@ function isImageLineageInput(snapshot, nodeId, name, type) {
 }
 
 function getImageLineageEntries(snapshot, nodeId, node) {
+    const inputs = node?.inputs || {};
+    if (getNodeName(node) === "GGSwitchBranch" || isSwitchNode(node) ||
+        ["on_true", "on_false", "if_true", "if_false", "branch_true", "branch_false", "onTrue", "onFalse"]
+            .some((name) => name in inputs)) {
+        // 图像与条件选择共用实际选中分支，未执行的一路不能决定图像的模型和提示词。
+        return getPositivePromptEntries(snapshot, nodeId, node);
+    }
     return getExecutionInputEntries(snapshot, nodeId, node)
         .filter((entry) => isImageLineageInput(snapshot, nodeId, entry.name, entry.type));
 }
@@ -508,13 +509,41 @@ function isPromptPipelineInput(name) {
     return PIPE_INPUT_NAMES.has(key) || key.includes("pipe") || key.includes("pipeline");
 }
 
+function resolveLiteralInput(snapshot, value, seen = new Set()) {
+    const ref = getExecutionRef(value);
+    if (!ref) return value;
+    if (seen.has(ref)) return undefined;
+    seen.add(ref);
+    const node = getExecutionNode(getExecutionNodes(snapshot), ref);
+    // 只解释原生常量；动态运算的条件须由执行结果提供，静态图不猜测。
+    if (!/^Primitive(?:Boolean|String|Int|Float)$/.test(getNodeName(node))) return undefined;
+    return resolveLiteralInput(snapshot, node?.inputs?.value, seen);
+}
+
 function getPositivePromptEntries(snapshot, nodeId, node) {
     const entries = getExecutionInputEntries(snapshot, nodeId, node)
         .filter((entry) => !isNegativeInputName(entry.name));
-    if (isSwitchNode(node)) {
-        const selected = getSwitchValue(node) ? "on_true" : "on_false";
-        return entries.filter((entry) => normalizeName(entry.name) === selected);
+    const inputs = node?.inputs || {};
+    if (getNodeName(node) === "GGSwitchBranch") {
+        const branches = entries.filter((entry) => /^(?:autogrow\.)?输入\d+$/.test(entry.name));
+        const selected = resolveLiteralInput(snapshot, inputs["生效输入"]);
+        if (selected === undefined && getExecutionRef(inputs["生效输入"])) return [];
+        if (selected !== undefined && selected !== null && typeof selected !== "string") return [];
+        // 原生分支选择器未指定时同后端一致，回退第一条已连接输入。
+        const key = selected || branches[0]?.name.replace(/^autogrow\./, "");
+        return branches.filter((entry) => entry.name.replace(/^autogrow\./, "") === key);
     }
+    for (const [onTrue, onFalse] of [["on_true", "on_false"], ["if_true", "if_false"], ["branch_true", "branch_false"], ["onTrue", "onFalse"]]) {
+        if (!(onTrue in inputs) && !(onFalse in inputs)) continue;
+        for (const name of ["boolean", "condition", "switch", "条件", "开关"]) {
+            if (!(name in inputs)) continue;
+            const condition = resolveLiteralInput(snapshot, inputs[name]);
+            if (condition === undefined || condition === null || typeof condition === "object") return [];
+            return entries.filter((entry) => entry.name === (toBoolean(condition) ? onTrue : onFalse));
+        }
+        return [];
+    }
+    if (isSwitchNode(node)) return [];
 
     if (isSamplingStageNode(node)) {
         const direct = entries.filter((entry) => isPositivePromptInput(entry.name) ||
@@ -569,7 +598,7 @@ function scorePromptText(node, name, text, depth) {
 }
 
 function readExecutionTextCandidates(node, nodeId, negativePath, source, depth) {
-    if (!node || negativePath || isNegativeTextNode(node) || isPromptBlacklistedNode(node, nodeId)) return [];
+    if (!node || negativePath || isNegativeTextNode(node)) return [];
     const inputs = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
     const textEntries = Object.entries(inputs).filter(([name]) =>
         isTextInputName(name) || isPositivePromptInput(name)
@@ -626,6 +655,31 @@ function resolvePromptFromSampler(snapshot, samplerId, source) {
     return resolvePromptFromExecutionSnapshot(snapshot, samplerId, source);
 }
 
+function getRuntimePromptResult(snapshot, nodeId, outputSlot = 0) {
+    const output = snapshot?.__ggRuntimeOutputs?.[String(nodeId)];
+    const unknown = { known: false, text: "" };
+    if (!output) return unknown;
+    const strings = (value) => (Array.isArray(value) ? value : [value])
+        .filter((text) => typeof text === "string").map((text) => text.trim());
+    const saved = strings(output.guli_positive_prompt);
+    if (saved.length) {
+        const flags = output.guli_positive_prompt_resolved;
+        const resolved = Array.isArray(flags) ? flags[flags.length - 1] : flags;
+        const text = saved[saved.length - 1];
+        // 保存节点只发送最新一张图；不同列表调用的提示词不能拼成一段。
+        return { known: resolved === true || (resolved !== false && Boolean(text)), text };
+    }
+    // UI 的 text 回包并非输出槽数组；只在请求 STRING 槽时使用。
+    const meta = getSnapshotNodeMeta(snapshot, nodeId)?.outputs?.[outputSlot];
+    if (meta ? !String(meta.type).toUpperCase().includes("STRING") : outputSlot !== 0) return unknown;
+    const values = strings(output.text);
+    return values.length ? { known: true, text: [...new Set(values)].join("\n\n") } : unknown;
+}
+
+function getRuntimeText(snapshot, nodeId, outputSlot = 0) {
+    return getRuntimePromptResult(snapshot, nodeId, outputSlot).text;
+}
+
 function resolvePromptFromExecutionSnapshot(snapshot, targetNodeId, source = "execution-snapshot") {
     const nodes = getExecutionNodes(snapshot);
     if (!nodes) return emptyPromptInfo(source);
@@ -643,6 +697,15 @@ function resolvePromptFromExecutionSnapshot(snapshot, targetNodeId, source = "ex
 
         const node = getExecutionNode(nodes, current.nodeId);
         if (!node) continue;
+        const runtime = !isNegativeTextNode(node) && getRuntimePromptResult(snapshot, current.nodeId, current.outputSlot ?? 0);
+        if (runtime?.known) {
+            candidates.push({ info: { ...promptInfo(runtime.text, source + ":runtime", { ...node, id: current.nodeId }), resolved: true }, score: 300 - current.depth });
+            // 明确空串同样是终值，不能回填旧静态文本。
+            continue;
+        }
+        // 文本端口后的不透明改写必须有本次运行终值；祖先文本并不等于编码器实际输入。
+        if (current.textPath && getExecutionInputEntries(snapshot, current.nodeId, node)
+            .some((entry) => isTextInputName(entry.name) || /文本|提示词/.test(entry.name))) continue;
         candidates.push(...readExecutionTextCandidates(node, current.nodeId, current.negativePath, source, current.depth));
 
         // A negative text node is a terminal guard. It cannot be a valid
@@ -651,7 +714,10 @@ function resolvePromptFromExecutionSnapshot(snapshot, targetNodeId, source = "ex
         if (isNegativeTextNode(node)) continue;
 
         for (const entry of getPositivePromptEntries(snapshot, current.nodeId, node)) {
-            queue.push({ nodeId: entry.ref, negativePath: current.negativePath, depth: current.depth + 1 });
+            queue.push({ nodeId: entry.ref, outputSlot: Array.isArray(entry.value) ? Number(entry.value[1]) || 0 : 0,
+                textPath: current.textPath || entry.type.includes("STRING") ||
+                    (isTextInputName(entry.name) && !isPositivePromptInput(entry.name)),
+                negativePath: current.negativePath, depth: current.depth + 1 });
         }
     }
 
@@ -718,6 +784,7 @@ function rememberExecutionSnapshot(promptId, snapshot, graph = app.graph, topolo
         __ggTopology: topology || previous?.__ggTopology || buildGraphTopology(graph),
         outputNodes: previous?.outputNodes || new Set(),
         fetchedFromHistory: previous?.fetchedFromHistory || false,
+        __ggRuntimeOutputs: previous?.__ggRuntimeOutputs || {},
     });
     while (executionSnapshots.size > MAX_TRACKED_EXECUTION_SNAPSHOTS) {
         executionSnapshots.delete(executionSnapshots.keys().next().value);
@@ -730,22 +797,25 @@ function getPromptId(detail) {
 }
 
 function resolvePromptInfoForOutput(node, promptId = "") {
+    const targetId = node?.__ggSuyanExecutionId || node?.id;
     const snapshot = promptId ? executionSnapshots.get(String(promptId)) : null;
     if (snapshot) {
         const source = snapshot.fetchedFromHistory
             ? "history-execution-snapshot"
             : "queued-execution-snapshot";
+        const captured = getRuntimePromptResult(snapshot, targetId);
+        if (captured.known) return { ...promptInfo(captured.text, source + ":runtime", { ...node, id: targetId }), resolved: true };
         // The save node is only the transport endpoint. First follow its image
         // lineage to the sampler that produced this image, then follow only
         // that sampler's positive conditioning branch.
-        for (const candidate of findSamplerCandidates(snapshot, node?.id)) {
+        for (const candidate of findSamplerCandidates(snapshot, targetId)) {
             const found = resolvePromptFromSampler(snapshot, candidate.nodeId, source);
-            if (found.text) return found;
+            if (found.text || found.resolved) return found;
         }
 
         // Keep a conservative fallback for custom image-producing nodes that
         // do not expose a recognizable sampler or image input type.
-        const found = resolvePromptFromExecutionSnapshot(snapshot, node?.id, source);
+        const found = resolvePromptFromExecutionSnapshot(snapshot, targetId, source);
         if (found.text) return found;
         // An execution snapshot is authoritative even when its prompt is empty.
         return promptInfo("", source, node);
@@ -753,11 +823,15 @@ function resolvePromptInfoForOutput(node, promptId = "") {
     return resolveTextPromptInfoForNode(node, app.graph, "live-graph");
 }
 
-function rememberNodeOutput(node, output, promptId = "") {
+function rememberNodeOutput(node, output, promptId = "", executionId = node?.id) {
     if (!node || !output) return;
+    node.__ggSuyanExecutionId = String(executionId);
     if (promptId) {
         const record = executionSnapshots.get(String(promptId));
-        if (record) record.outputNodes.add(node);
+        if (record) {
+            record.outputNodes.add(node);
+            record.__ggRuntimeOutputs[String(executionId)] = output;
+        }
     }
     if (Array.isArray(output.images) && output.images.length > 0) {
         node.__ggLastImages = output.images;
@@ -776,27 +850,37 @@ function rememberNodeOutput(node, output, promptId = "") {
             node.__ggLastPrompt = node.__ggLastPromptInfo.text;
         }
     }
+    if (node.__ggLastImages || node.__ggLastComparerImages) {
+        node.__ggSuyanOutputStates ??= new Map();
+        node.__ggSuyanOutputStates.set(String(executionId), {
+            __ggLastImages: node.__ggLastImages, __ggLastComparerImages: node.__ggLastComparerImages,
+            __ggLastPromptId: node.__ggLastPromptId, __ggLastPromptInfo: node.__ggLastPromptInfo,
+            __ggLastPrompt: node.__ggLastPrompt,
+        });
+    }
 }
 
-/** 保存节点执行后，记录这次输出的 images（含最新批次）及当时的关联提示词快照。 */
+/** 缺少完整执行路径的旧版回调只认唯一实例；共享定义等 executed 事件补齐路径。 */
+function rememberUnambiguousOutput(node, output) {
+    if ((app.api ?? api)?.__ggSuyanEventsInstalled) return;
+    const paths = [];
+    visitExecutionNodes(app.graph, (candidate, id) => {
+        if (candidate === node) paths.push(id);
+    });
+    if (paths.length === 1) rememberNodeOutput(node, output, activePromptId, paths[0]);
+}
+
+/** 保存与对比节点共用旧版回调；新版由含完整路径的 executed 事件记录。 */
 function rememberSaveOutput(node) {
     const original = node?.onExecuted;
     node.onExecuted = function (output) {
         const result = original?.apply(this, arguments);
-        rememberNodeOutput(this, output, activePromptId);
+        rememberUnambiguousOutput(this, output);
         return result;
     };
 }
 
-/** 对比节点执行后，记录 a_images / b_images（{filename,subfolder,type} 列表）。 */
-function rememberComparerOutput(node) {
-    const original = node?.onExecuted;
-    node.onExecuted = function (output) {
-        const result = original?.apply(this, arguments);
-        rememberNodeOutput(this, output, activePromptId);
-        return result;
-    };
-}
+const rememberComparerOutput = rememberSaveOutput;
 
 /** 从图像项信息（{filename, subfolder, type}）构建 /view 访问 URL。 */
 function buildViewUrl(item) {
@@ -836,6 +920,55 @@ function getNodePromptInfo(node, graph) {
     return resolveTextPromptInfoForNode(node, graph, "live-graph");
 }
 
+const CLIP_MODEL_LABELS = Object.freeze({
+    krea2: "Krea 2", qwen_image: "Qwen-Image", flux: "FLUX", flux2: "FLUX.2", flux3: "FLUX.3",
+    stable_diffusion: "Stable Diffusion", sdxl: "SDXL 1.0", sd3: "Stable Diffusion 3",
+    stable_cascade: "Stable Cascade", lumina2: "Lumina 2", hidream: "HiDream-I1",
+    hunyuan_video: "HunyuanVideo", hunyuan_image: "HunyuanImage", ltxv: "LTX Video",
+});
+
+function resolveGenerationMethod(snapshot, targetId) {
+    const nodes = getExecutionNodes(snapshot);
+    if (!nodes) return "comfyui";
+    // 沿图像/Latent 回溯到最初采样阶段，后续放大、精修的 CLIP 不覆盖首次出图模型。
+    const seen = new Set();
+    const initialStages = (id, depth = 0) => {
+        if (seen.has(id) || depth > 64) return [];
+        seen.add(id);
+        const node = getExecutionNode(nodes, id);
+        if (!node) return [];
+        const earlier = getImageLineageEntries(snapshot, id, node)
+            .flatMap((entry) => initialStages(entry.ref, depth + 1));
+        return earlier.length ? earlier : isSamplingStageNode(node) ? [id] : [];
+    };
+    const readLoader = (id) => {
+        const node = getExecutionNode(nodes, id);
+        if (!/clip.*loader|loader.*clip/i.test(getNodeName(node)) || /vision/i.test(getNodeName(node))) return "";
+        const value = node?.inputs?.type ?? node?.inputs?.clip_type;
+        return typeof value === "string" && value.trim() ? (CLIP_MODEL_LABELS[normalizeName(value)] || value.trim()) : "";
+    };
+    for (const stageId of initialStages(String(targetId))) {
+        const queue = [stageId], visited = new Set();
+        while (queue.length && visited.size < 512) {
+            const id = queue.shift();
+            if (visited.has(id)) continue;
+            visited.add(id);
+            const label = readLoader(id);
+            if (label) return label;
+            const node = getExecutionNode(nodes, id);
+            const selected = getPositivePromptEntries(snapshot, id, node);
+            const selectedRefs = new Set(selected.map((entry) => entry.ref));
+            for (const entry of getExecutionInputEntries(snapshot, id, node)) {
+                const key = normalizeName(entry.name);
+                if (isNegativeInputName(key)) continue;
+                if (selectedRefs.has(entry.ref) || key === "clip" || entry.type === "CLIP") queue.push(entry.ref);
+            }
+        }
+    }
+    // 缺少目标链路的 CLIP 类型时保留通用来源，不能借用断开的其它模型。
+    return "comfyui";
+}
+
 function isExecutionSnapshotSource(source) {
     return source === "execution-snapshot" || source === "queued-execution-snapshot" ||
         source === "history-execution-snapshot";
@@ -846,49 +979,26 @@ function isExecutionSnapshotSource(source) {
  * 每张图记录它对应的提示词（执行时快照优先；未执行过的节点回退实时解析），
  * 供素言分组：提示词相同才归同一组。
  */
-function collectCanvasPayload() {
+function collectCanvasPayload(liveSnapshot = null) {
     const graph = app.graph;
-    const nodes = graph?._nodes ?? [];
     const images = [];
-
-    for (const node of nodes) {
-        if (isNodeBypassed(node)) continue;
-
-        if (isSaveNode(node)) {
-            const url = getSaveNodeLatestImageUrl(node);
-            if (url) {
-                const prompt = getNodePromptInfo(node, graph);
-                images.push({
-                    nodeName: getNodeName(node),
-                    nodeTitle: node.title,
-                    nodeId: String(node.id),
-                    sourceUrl: url,
-                    prompt: prompt.text,
-                    promptInfo: prompt,
-                });
-            }
-            continue;
-        }
-
-        if (isComparerNode(node)) {
-            const urls = getComparerLatestImageUrls(node);
-            if (urls.length > 0) {
-                const prompt = getNodePromptInfo(node, graph);
-                urls.forEach((url) =>
-                    images.push({
-                        nodeName: getNodeName(node),
-                        nodeTitle: node.title,
-                        nodeId: String(node.id),
-                        sourceUrl: url,
-                        prompt: prompt.text,
-                        promptInfo: prompt,
-                    })
-                );
-            }
-            continue;
-        }
-    }
-
+    visitExecutionNodes(graph, (node, executionId, parents) => {
+        if (isNodeBypassed(node) || parents.some(isNodeBypassed)) return;
+        if (!isSaveNode(node) && !isComparerNode(node)) return;
+        // 子图定义可以被多次实例化，按完整执行路径隔离各实例的输出。
+        const state = node.__ggSuyanOutputStates?.get(executionId);
+        if (node.__ggSuyanOutputStates?.size && !state) return;
+        const outputNode = Object.assign(Object.create(node), state || {}, { __ggSuyanExecutionId: executionId });
+        const urls = isSaveNode(node) ? [getSaveNodeLatestImageUrl(outputNode)].filter(Boolean) : getComparerLatestImageUrls(outputNode);
+        if (!urls.length) return;
+        const prompt = getNodePromptInfo(outputNode, graph);
+        const snapshot = executionSnapshots.get(String(outputNode.__ggLastPromptId)) || liveSnapshot || buildUiExecutionSnapshot(graph);
+        const generationMethod = resolveGenerationMethod(snapshot, executionId);
+        for (const url of urls) images.push({
+            nodeName: getNodeName(node), nodeTitle: node.title, nodeId: executionId,
+            sourceUrl: url, prompt: prompt.text, promptInfo: prompt, generationMethod,
+        });
+    });
     return { images };
 }
 
@@ -1040,7 +1150,7 @@ function parseEmbeddedPrompt(bytes) {
         }
         for (const comment of jpegComments) {
             const found = parseMetadataPromptValue(decodeBytes(comment));
-            if (found.text) return found;
+            if (found.text || found.resolved) return found;
         }
     }
 
@@ -1072,9 +1182,8 @@ async function getImageBlob(image) {
 
 async function enrichPromptFromImageMetadata(images) {
     for (const image of images) {
-        // An empty prompt in an execution snapshot is intentional. Do not
-        // replace it with metadata that may belong to an older file version.
-        if (image.prompt || isExecutionSnapshotSource(image.promptInfo?.source)) continue;
+        // 当前输出文件自身的元数据是末级回退；静态图没有文本不等于实际提示词为空。
+        if (image.prompt || image.promptInfo?.resolved === true) continue;
         try {
             const blob = await getImageBlob(image);
             const found = parseEmbeddedPrompt(new Uint8Array(await blob.arrayBuffer()));
@@ -1092,14 +1201,17 @@ async function enrichPromptFromImageMetadata(images) {
 async function sendImageGroupToSuyan(group) {
     const form = new FormData();
 
-    // 每张图各自关联的提示词已解析（prompt 相同才会在这一组里），作为本组 fallback。
-    // PNG 内嵌元数据优先；JPEG/WEBP 用此 prompt 落库，从而按提示词正确分组。
+    // 明确的运行时终值优先于 PNG 内嵌旧词；未知文本仍允许接收端补内嵌值。
     const prompt = group.prompt || "";
-    if (prompt) {
+    if (prompt || group.promptResolved) {
         form.append("prompt", prompt);
         form.append("title", prompt.slice(0, 24));
     }
-    form.append("generationMethod", "comfyui");
+    if (group.promptResolved) form.append("promptResolved", "true");
+    form.append("generationMethod", group.generationMethod || "comfyui");
+    if (prompt || group.promptResolved || (group.generationMethod && group.generationMethod !== "comfyui")) {
+        form.append("preferRequestMetadata", "true");
+    }
 
     let index = 0;
     for (const image of group.images) {
@@ -1132,7 +1244,13 @@ export async function collectAndSend() {
     if (executionHistoryPromises.size > 0) {
         await Promise.all([...executionHistoryPromises.values()]);
     }
-    const { images } = collectCanvasPayload();
+    let liveSnapshot = null;
+    try {
+        if (typeof app.graphToPrompt === "function") liveSnapshot = await app.graphToPrompt();
+    } catch {
+        // 已执行图仍以对应历史为准，实时序列化失败时继续使用原有回退。
+    }
+    const { images } = collectCanvasPayload(liveSnapshot);
 
     if (images.length === 0) {
         return {
@@ -1161,8 +1279,9 @@ export async function collectAndSend() {
     // 不同提示词的图分批发送（素言按 fallback prompt 各自成组）。无提示词的图单独一批。
     const groups = new Map();
     for (const image of images) {
-        const key = image.prompt || "__no_prompt__";
-        if (!groups.has(key)) groups.set(key, { prompt: image.prompt || "", images: [] });
+        const promptResolved = image.promptInfo?.resolved === true;
+        const key = JSON.stringify([image.prompt || "", image.generationMethod || "comfyui", promptResolved]);
+        if (!groups.has(key)) groups.set(key, { prompt: image.prompt || "", generationMethod: image.generationMethod, promptResolved, images: [] });
         groups.get(key).images.push(image);
     }
 
@@ -1213,7 +1332,10 @@ async function rememberSnapshotFromHistory(promptId) {
         const existing = executionSnapshots.get(String(promptId));
         rememberExecutionSnapshot(promptId, snapshot, app.graph, existing?.__ggTopology || buildGraphTopology(app.graph));
         const record = executionSnapshots.get(String(promptId));
-        if (record) record.fetchedFromHistory = true;
+        if (record) {
+            record.fetchedFromHistory = true;
+            Object.assign(record.__ggRuntimeOutputs, entry.outputs || {});
+        }
     } catch {
         // History is a strengthening fallback. The queued graph snapshot is
         // still usable when an older ComfyUI build does not expose this route.
@@ -1266,10 +1388,12 @@ function installExecutionHooks() {
     });
 
     eventApi.addEventListener("executed", ({ detail }) => {
-        const node = getGraphNode(app.graph, detail?.node);
-        if (!node || (!isSaveNode(node) && !isComparerNode(node))) return;
+        const executionId = detail?.node;
+        const node = executionPath(app.graph, executionId)?.node || getGraphNode(app.graph, executionId);
+        if (!node) return;
         const promptId = getPromptId(detail) || activePromptId;
-        rememberNodeOutput(node, detail?.output, promptId);
+        // 文本节点的运行时 UI 输出也须归入本次执行，而非只监听保存节点。
+        rememberNodeOutput(node, detail?.output, promptId, executionId);
     });
 
     eventApi.addEventListener("execution_success", ({ detail }) => {
@@ -1293,8 +1417,8 @@ function installExecutionHooks() {
 // 可重复安全调用。configure(加载工作流) 会重建 _nodes，所以同时包一层 configure
 // 在重建后重扫；add 包一层用于运行期新建的节点。
 function scanAndHookNodes(graph) {
-    for (const node of graph?._nodes ?? []) {
-        if (node.__ggSuyanHooked) continue;
+    visitExecutionNodes(graph, (node) => {
+        if (node.__ggSuyanHooked) return;
         if (isSaveNode(node)) {
             rememberSaveOutput(node);
             node.__ggSuyanHooked = true;
@@ -1302,7 +1426,7 @@ function scanAndHookNodes(graph) {
             rememberComparerOutput(node);
             node.__ggSuyanHooked = true;
         }
-    }
+    });
 }
 
 function installNodeHooks() {

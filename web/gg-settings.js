@@ -3,6 +3,153 @@ import { app } from "../../scripts/app.js";
 const SETTINGS_ID = "GuliNodes";
 const VERSION = "1.2.0";
 const REPOSITORY_URL = "https://github.com/guliacer/ComfyUI-GuliNodes";
+let settingsCategoryObserver = null;
+
+function ensureSettingsCategoryPriority() {
+    if (settingsCategoryObserver || !document.body) return;
+    const dialogSelector = '[data-testid="settings-dialog"]';
+    let frame = 0;
+    const schedule = () => {
+        if (frame) return;
+        frame = requestAnimationFrame(() => {
+            frame = 0;
+            for (const dialog of document.querySelectorAll(dialogSelector)) {
+                const entry = dialog.querySelector('nav [data-nav-id="root/GuliNodes"]');
+                const group = entry?.parentElement;
+                const first = group?.querySelector(':scope > [data-nav-id]');
+                // 保留「其他」标题与其余分类顺序；移动原入口，保留宿主点击与键盘行为。
+                if (first && first !== entry) group.insertBefore(entry, first);
+            }
+        });
+    };
+    // 弹窗由宿主按需挂载；只筛选新增弹窗和设置导航变化，实际查询合并到下一帧。
+    settingsCategoryObserver = new MutationObserver(records => {
+        if (records.some(record =>
+            (record.target instanceof Element && record.target.closest(`${dialogSelector} nav`)) ||
+            [...record.addedNodes].some(node => node instanceof Element &&
+                (node.matches(dialogSelector) || node.querySelector(dialogSelector)))
+        )) schedule();
+    });
+    settingsCategoryObserver.observe(document.body, { childList: true, subtree: true });
+    schedule();
+}
+
+function ensureSettingsLayout() {
+    const styleId = "gg-settings-layout";
+    if (document.getElementById(styleId)) return;
+    const style = document.createElement("style");
+    style.id = styleId;
+    // 只修正本插件的宿主设置行，保留原生搜索、控件与持久化；
+    // 不依赖皮肤档位，也不扫描或搬动宿主 DOM。
+    style.textContent = `
+        /* 只在本插件独立分类中分栏；全局搜索混入其它插件时保留宿主布局。 */
+        div:has(> .setting-group > [data-setting-id^="GuliNodes."]):not(:has(> .setting-group > [data-setting-id]:not([data-setting-id^="GuliNodes."]))) {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+            align-items: start;
+            gap: 16px 24px;
+            width: 100%;
+            max-width: 1100px;
+        }
+        .setting-group:has(> [data-setting-id^="GuliNodes."]) {
+            container: gg-settings / inline-size;
+            min-width: 0;
+            width: 100%;
+        }
+        .setting-group:has(> [data-setting-id="GuliNodes.about"]) {
+            grid-column: 1 / -1;
+        }
+        .setting-group:has(> [data-setting-id^="GuliNodes."]) > .border-t {
+            margin-block: 8px !important;
+        }
+        .setting-group:has(> [data-setting-id^="GuliNodes."]) > h3 {
+            margin: 0 0 4px;
+            font-size: 14px;
+            line-height: 22px;
+        }
+        [data-setting-id^="GuliNodes."].setting-item {
+            margin-bottom: 2px;
+        }
+        [data-setting-id^="GuliNodes."].setting-item > div:first-child {
+            display: grid;
+            grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
+            align-items: center;
+            gap: 6px 20px;
+            min-height: 32px;
+        }
+        [data-setting-id^="GuliNodes."].setting-item > div:first-child > div {
+            min-width: 0;
+        }
+        [data-setting-id^="GuliNodes."].setting-item > div:first-child > div:last-child {
+            justify-content: flex-start;
+            max-width: 100%;
+        }
+        [data-setting-id^="GuliNodes."] [role="combobox"],
+        [data-setting-id^="GuliNodes."] input:not([type="checkbox"]):not([type="radio"]),
+        [data-setting-id^="GuliNodes."] select,
+        [data-setting-id^="GuliNodes."] textarea {
+            max-width: 100%;
+        }
+        [data-setting-id^="GuliNodes."] [role="radiogroup"] {
+            width: auto;
+            max-width: 100%;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+        }
+        [data-setting-id^="GuliNodes."] [role="radiogroup"] > div {
+            flex: 0 0 auto;
+        }
+        [data-setting-id^="GuliNodes."] [role="radiogroup"] label {
+            white-space: nowrap;
+        }
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] > div:first-child {
+            align-items: start;
+        }
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] > div:first-child > div:first-child {
+            padding-top: 2px;
+        }
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] > div:first-child > div:last-child > div {
+            width: 100%;
+            min-width: 0;
+        }
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] .gg-node-glow-effect-pool-row,
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] .gg-node-glow-effect-pool-row > td:last-child {
+            display: block;
+            padding: 0;
+        }
+        /* 新版宿主已提供标签，旧版表格渲染仍保留自定义行的标签。 */
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] .gg-node-glow-effect-pool-row > td:first-child {
+            display: none;
+        }
+        [data-setting-id="GuliNodes.nodeGlow.effectPool"] .gg-node-glow-effect-pool-row label {
+            flex: 0 0 auto;
+            white-space: nowrap;
+        }
+        [data-setting-id="GuliNodes.about"].setting-item > div:first-child {
+            display: block;
+        }
+        [data-setting-id="GuliNodes.about"] > div:first-child > div:first-child {
+            display: none;
+        }
+        [data-setting-id="GuliNodes.about"] .gg-settings-about-row,
+        [data-setting-id="GuliNodes.about"] .gg-settings-about-row > td {
+            display: block;
+            padding: 0 !important;
+            margin: 0 !important;
+            border: 0 !important;
+        }
+        @container gg-settings (max-width: 560px) {
+            [data-setting-id^="GuliNodes."].setting-item > div:first-child {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            [data-setting-id^="GuliNodes."].setting-item:has([role="switch"]) > div:first-child {
+                grid-template-columns: minmax(0, 200px) minmax(0, 1fr);
+                column-gap: 12px;
+            }
+        }
+    `;
+    document.head.appendChild(style);
+}
 
 function createBadgeLink({ href, src, alt, title }) {
     const link = document.createElement("a");
@@ -75,6 +222,11 @@ function createAboutRow() {
 
 app.registerExtension({
     name: "ComfyUI.GGNodes.Settings",
+
+    setup() {
+        ensureSettingsLayout();
+        ensureSettingsCategoryPriority();
+    },
 
     settings: [
         {

@@ -15,7 +15,7 @@ export function isParameterWidget(widget) {
     const name = String(widget.name ?? "");
     // ComfyUI 的图像 / 视频 / 音频展示控件必须保留；按钮和配置面板仍是参数。
     return !/^\$\$.*(?:preview|image|video|audio)/i.test(name)
-        && !/^(?:image|video|audio|preview|gg_image_comparer|gg_video_preview)$/i.test(String(widget.type ?? ""));
+        && !/^(?:image|video|audio|preview|gg_image_comparer|gg_video_preview|gg_subgraph_media_preview)$/i.test(String(widget.type ?? ""));
 }
 
 export function hasParameters(node) { return node?.widgets?.some(isParameterWidget) === true; }

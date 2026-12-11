@@ -17,6 +17,7 @@ const OFFICIAL_IMAGE_WIDGET = "image";
 const MASK_WIDGET = "遮罩文件";
 const PREVIEW_WIDGET = "gg_image_loader_preview";
 const ACTIONS_HEIGHT = 34;
+const MIN_NODE_WIDTH = 260;
 const MIN_IMAGE_HEIGHT = 80;
 
 function isTarget(node) {
@@ -143,12 +144,21 @@ function ensureOfficialImageWidget(node) {
     return widget;
 }
 
+// DOMWidget 的 width 优先于 node.size；旧布局留下的数值会让面板溢出或停在旧宽。
+// 保留宿主的边距与缩放计算，只同步它读取的外层宽度，不给面板另设像素下限。
+function syncPreviewWidth(panel) {
+    const width = Number(panel?.node?.size?.[0]);
+    if (panel?.widget && Number.isFinite(width) && width > 0 && panel.widget.width !== width) {
+        panel.widget.width = width;
+    }
+}
+
 function createPreview(node) {
     const host = document.createElement("div");
     host.className = "gg-image-loader-preview gg-surface";
     ensureGGDesign();
     applySurface(host);
-    Object.assign(host.style, { width: "100%", height: "100%", minHeight: "0", boxSizing: "border-box", padding: "6px", display: "flex", flexDirection: "column", gap: "6px", overflow: "hidden" });
+    Object.assign(host.style, { width: "100%", minWidth: "0", maxWidth: "100%", height: "100%", minHeight: "0", boxSizing: "border-box", padding: "6px", display: "flex", flexDirection: "column", gap: "6px", overflow: "hidden" });
 
     const actions = document.createElement("div");
     actions.className = "gg-image-loader-actions";
@@ -174,12 +184,16 @@ function createPreview(node) {
     // 操作栏与尺寸行固定，只有预览区分配节点剩余高度；图片本身不参与撑高。
     viewport.style.flex = "1 1 0";
     const panel = { host, actions, viewport, image, size, node, widget: null };
-    const minimumHeight = () => nextWidgetHeight(panel,
-        measurePanelHeight(host) || (actions.offsetHeight || ACTIONS_HEIGHT) + MIN_IMAGE_HEIGHT + 40);
+    const minimumHeight = () => {
+        syncPreviewWidth(panel);
+        return nextWidgetHeight(panel,
+            measurePanelHeight(host) || (actions.offsetHeight || ACTIONS_HEIGHT) + MIN_IMAGE_HEIGHT + 40);
+    };
     const widget = node.addDOMWidget?.(PREVIEW_WIDGET, "gg_image_loader_preview", host, {
         serialize: false,
         hideOnZoom: false,
         getMinHeight: minimumHeight,
+        onDraw: () => syncPreviewWidth(panel),
     });
     if (widget) {
         // addDOMWidget 不会把 options.serialize 落到 widget 上；不显式声明就会被
@@ -189,6 +203,7 @@ function createPreview(node) {
         // 不覆写 computeSize：宿主优先把它当作固定高度，只有原生
         // computeLayoutSize 才会在拖大、缩小和读档时重分配可用空间。
         panel.widget = widget;
+        syncPreviewWidth(panel);
     }
     return panel;
 }
@@ -696,6 +711,10 @@ function setupNode(node) {
     }
 
     try {
+        // Nodes 2.0 的自动贴合只管高度，首次宽度在节点上补齐；存档尺寸仍由原有逻辑恢复。
+        if (!node._ggNodes2SavedSize?.length && Number(node.size?.[0]) < MIN_NODE_WIDTH) {
+            node.setSize?.([MIN_NODE_WIDTH, Number(node.size?.[1]) || MIN_IMAGE_HEIGHT]);
+        }
         ensureGGDesign();
         const panel = createPreview(node);
         if (!panel?.widget) {
@@ -706,6 +725,8 @@ function setupNode(node) {
             return;
         }
         node._ggImageLoaderPanel = panel;
+        // 最小可用宽度归节点；内部按钮换行，图片等比适应，不与手动宽高争夺尺寸。
+        node._ggAutoFitMinWidth = Math.max(Number(node._ggAutoFitMinWidth) || 0, MIN_NODE_WIDTH);
         installPreviewSync(node);
         // 按钮放在 DOM 面板里；内部 image 桥接只追加且不序列化，保留原有输入下标。
         panel.actions.replaceChildren(

@@ -539,11 +539,10 @@ function nativeTitleButtonsLeftEdge(node) {
     return Number.isFinite(minLeft) ? minLeft : null;
 }
 
-// 官方（LiteGraph 原生）固定是否被启用：节点自带 pin 时我们不再画自己的置顶按钮，
-// 避免两个固定入口冲突（设计稿 4:259「官方有 pin 时我们不画置顶」）。
+// 仅在宿主确实提供可见的固定按钮时避开重复入口。
+// pinned 只是节点状态；固定后仍需保留本插件按钮以便取消固定。
 function hostHasOfficialPin(node) {
     if (!node) return false;
-    if (node.pinned === true) return true;
     const buttons = node.title_buttons;
     if (Array.isArray(buttons)) {
         for (const button of buttons) {
@@ -1851,7 +1850,8 @@ function syncVueTitle(node, enabled = isNodes2()) {
         actions._ggTitleActionOwner = node;
         actions.className = "gg-surface gg-vue-title-actions";
         applySurface(actions);
-        Object.assign(actions.style, { display: "inline-flex", gap: "3px", flex: "0 0 auto" });
+        // 原生右上角缩放热区向节点内部覆盖 16px；快捷按钮留出间距，避免点击落到缩放层。
+        Object.assign(actions.style, { display: "inline-flex", gap: "3px", flex: "0 0 auto", marginRight: "12px" });
         const add = (name, icon, action) => {
             const button = document.createElement("button");
             button.type = "button";
@@ -1885,7 +1885,7 @@ function syncVueTitle(node, enabled = isNodes2()) {
     ports.setAttribute("aria-pressed", String(readHiddenState(node)));
     const pin = actions.querySelector('[data-gg-action="pin"]');
     pin.style.display = pinFeatureEnabled ? "" : "none";
-    pin.title = isNodePinned(node) ? "取消置顶" : "置顶节点";
+    pin.title = isNodePinned(node) ? "取消固定" : "固定节点";
     pin.setAttribute("aria-label", pin.title);
     pin.setAttribute("aria-pressed", String(isNodePinned(node)));
 }

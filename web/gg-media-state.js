@@ -55,7 +55,8 @@ export function appendRecords(manifest, category, records, allowDuplicate = fals
     for (const source of records) {
         const key = source.signature || source.path;
         if (!allowDuplicate && known.has(key)) { skipped++; continue; }
-        const record = clone(source);
+        // 新追加的素材一律默认启用；已有工作流和重复跳过项的启停状态不改。
+        const record = { ...clone(source), enabled: true };
         if (!record.id || identifiers.has(record.id)) record.id = globalThis.crypto.randomUUID();
         identifiers.add(record.id);
         record.order = list.length;

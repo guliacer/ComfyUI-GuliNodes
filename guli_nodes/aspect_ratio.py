@@ -266,13 +266,13 @@ def _generate_latent_by_mode(mode_value, align_to_eight, apply_orientation) -> d
     if mode == "按宽高":
         return _empty_latent(
             values.get("批量大小", 1),
-            align_to_eight(edge_pixels(values.get("宽度", 1024), "宽度")),
+            align_to_eight(edge_pixels(values.get("宽度", 576), "宽度")),
             align_to_eight(edge_pixels(values.get("高度", 1024), "高度")),
         )
 
     ratio = values.get("宽高比例", "9:16")
     batch_size = values.get("批量大小", 1)
-    orientation = values.get("画面方向", "横屏")
+    orientation = values.get("画面方向", "竖屏")
     if mode == "按K数分辨率":
         width, height = dimensions_by_resolution(ratio, values.get("分辨率", "1K"), orientation)
     else:
@@ -289,18 +289,18 @@ def _latent_mode_inputs(io_module):
             io_module.Int.Input("边长", default=1024, min=64, max=8192, step=8),
             io_module.Combo.Input("边长类型", options=SIDE_TYPES, default="最长边"),
             io_module.Int.Input("批量大小", default=1, min=1, max=64),
-            io_module.Combo.Input("画面方向", options=ORIENTATION_TYPES, default="横屏"),
+            io_module.Combo.Input("画面方向", options=ORIENTATION_TYPES, default="竖屏"),
         ]),
         io_module.DynamicCombo.Option(key="按K数分辨率", inputs=[
             io_module.Combo.Input("宽高比例", options=LATENT_ASPECT_RATIOS, default="9:16"),
             io_module.Int.Input("批量大小", default=1, min=1, max=64),
-            io_module.Combo.Input("画面方向", options=ORIENTATION_TYPES, default="横屏"),
+            io_module.Combo.Input("画面方向", options=ORIENTATION_TYPES, default="竖屏"),
             io_module.Combo.Input("分辨率", options=RESOLUTION_OPTIONS, default="1K"),
         ]),
         io_module.DynamicCombo.Option(key="按宽高", inputs=[
             io_module.Int.Input(
                 "宽度",
-                default=1024,
+                default=576,
                 min=64,
                 max=MAX_EDGE,
                 step=8,
@@ -335,9 +335,9 @@ def _legacy_latent_mode_inputs():
         "边长": ("INT", {"default": 1024, "min": 64, "max": 8192, "step": 8}),
         "边长类型": (SIDE_TYPES, {"default": "最长边"}),
         "批量大小": ("INT", {"default": 1, "min": 1, "max": 64}),
-        "画面方向": (ORIENTATION_TYPES, {"default": "横屏"}),
+        "画面方向": (ORIENTATION_TYPES, {"default": "竖屏"}),
         "分辨率": (RESOLUTION_OPTIONS, {"default": "1K"}),
-        "宽度": ("INT", {"default": 1024, "min": 64, "max": MAX_EDGE, "step": 8}),
+        "宽度": ("INT", {"default": 576, "min": 64, "max": MAX_EDGE, "step": 8}),
         "高度": ("INT", {"default": 1024, "min": 64, "max": MAX_EDGE, "step": 8}),
         "Latent": ("LATENT",),
         "图像": ("IMAGE",),

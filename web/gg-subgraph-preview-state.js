@@ -1,4 +1,4 @@
-// 子图预览的数据适配层：只读执行路径和媒体回包，不改节点、连线或工作流。
+// 子图预览的数据适配层：沿用原生预览请求、执行路径和媒体回包，不改节点、连线或工作流。
 export function executionPath(root, executionId) {
     if (executionId == null || !root) return null;
     const parts = String(executionId).split(":");
@@ -27,7 +27,7 @@ export function visitExecutionNodes(root, visit, prefix = "", parents = [], seen
     }
 }
 
-export const MEDIA_OUTPUT_KEYS = Object.freeze(["images", "videos", "gifs", "a_images", "b_images", "guli_video_preview"]);
+export const MEDIA_OUTPUT_KEYS = Object.freeze(["images", "videos", "video", "gifs", "a_images", "b_images", "guli_video_preview"]);
 
 export function outputSignature(output) {
     return JSON.stringify(MEDIA_OUTPUT_KEYS.map(key => output?.[key] ?? null));
@@ -49,7 +49,7 @@ export function outputMedia(output, apiURL, stamp = "") {
         } else if (item.filename) {
             const format = String(item.format ?? "");
             kind = IMAGE_FILE.test(name) ? "image" :
-                VIDEO_FILE.test(name) || format.startsWith("video/") || group === "videos" ? "video" : "image";
+                VIDEO_FILE.test(name) || format.startsWith("video/") || (group === "videos" || group === "video") ? "video" : "image";
             // 不把强制缩略图/格式转换参数加到视频 URL 上，保留原生 Range 播放。
             url = apiURL("/view?" + new URLSearchParams({
                 filename: item.filename, subfolder: item.subfolder ?? "",
@@ -66,6 +66,13 @@ export function outputMedia(output, apiURL, stamp = "") {
     return media;
 }
 
+// 原生缓存保存 URL 列表；只借用显示，不接管宿主 Blob URL 的回收。
+export function previewMedia(previews) {
+    if (!Array.isArray(previews)) return [];
+    const urls = [...new Set(previews.filter(url => typeof url === "string" && url))];
+    return urls.map(url => ({ kind: "image", url, label: "已有采样预览", refs: 0 }));
+}
+
 // 每个祖先可共用一帧；最后一个使用者释放时才回收自己的 Blob URL。
 export function retainMedia(items) {
     for (const item of items) item.refs++;
@@ -79,4 +86,12 @@ export function releaseMedia(items, revoke = url => URL.revokeObjectURL(url)) {
             item.released = true;
         }
     }
+}
+
+// 只为当前请求补足默认预览方式；auto 走 ComfyUI 原生 Latent2RGB，
+// 不加载 VAE / TAESD、不改全局设置，显式 none / latent2rgb / taesd 保持原样。
+export function previewRequestOptions(options) {
+    const method = options?.previewMethod;
+    if (method && method !== "default") return options;
+    return { ...options, previewMethod: "auto" };
 }

@@ -28,7 +28,9 @@ def register_media_routes():
     routes = PromptServer.instance.routes
     _io_limit = asyncio.Semaphore(3)
 
-    def category_of(value):
+    def category_of(value, *, auto=False):
+        if auto and value == "auto":
+            return value
         if value not in EXTENSIONS:
             raise ValueError("素材分类无效，请选择图像、视频或音频。")
         return value
@@ -84,9 +86,13 @@ def register_media_routes():
                 temporary.unlink(missing_ok=True)
 
     def scan_page(folder, category, recursive, offset):
-        directory = resolve_media_path(folder, directory=True)
+        directory = resolve_media_path(folder, missing_ok=True)
+        if not directory.exists():
+            raise ValueError("素材路径不存在，请检查服务器上的文件或文件夹路径；浏览器本机文件请复制文件后粘贴或直接上传。")
         def candidates():
-            if recursive:
+            if directory.is_file():
+                yield directory
+            elif recursive:
                 for current, folders, files in os.walk(directory, followlinks=False):
                     folders.sort()
                     for name in sorted(files):
@@ -96,13 +102,14 @@ def register_media_routes():
         page = list(itertools.islice(candidates(), offset, offset + 101))
         records, errors, skipped = [], [], 0
         for p in page[:100]:
-            if p.suffix.lower() not in EXTENSIONS[category]:
+            detected = next((key for key, suffixes in EXTENSIONS.items() if p.suffix.lower() in suffixes), None) if category == "auto" else category
+            if detected is None or p.suffix.lower() not in EXTENSIONS[detected]:
                 skipped += 1
                 continue
             try:
                 # resolve() 后再次校验，目录内的符号链接也不能越过许可边界。
                 p = resolve_media_path(str(p))
-                records.append(make_record(p, category))
+                records.append(make_record(p, detected))
             except Exception as exc:
                 errors.append({"name": p.name, "error": str(exc)})
         return {"records": records, "skipped": skipped, "errors": errors, "next_offset": offset + 100 if len(page) > 100 else None}
@@ -111,7 +118,7 @@ def register_media_routes():
     async def scan(request):
         try:
             body = await request.json()
-            category = category_of(body.get("category"))
+            category = category_of(body.get("category"), auto=True)
             offset = max(0, int(body.get("offset", 0)))
             result = await worker(scan_page, body.get("path"), category, body.get("recursive") is True, offset)
             return web.json_response(result)
